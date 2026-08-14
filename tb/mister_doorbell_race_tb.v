@@ -9,13 +9,20 @@
 //  generation compare says "clear" and the ONLY thing that saves the event is
 //  the intra-always-block statement order (the `fire' block placed last).
 //
-//  Two readings of "ack" exist on this block, and both are raced here:
+//  Three contended cycles are raced here:
 //
-//    RACE-A  the CAUSE force-clear WRITE (0x1000 W, mister_doorbell.v:212-215)
-//            lands on the same posedge as `fire' (:218).
-//    RACE-B  the accepted R beat of a clearing read (rd_cause_ack, :208) lands
-//            on the same posedge as `fire', with gen == snap_gen so the clear
-//            is armed and only statement order suppresses it.
+//    RACE-A  the CAUSE force-clear WRITE (0x1000 W) lands on the same posedge
+//            as `fire'.
+//    RACE-B  the accepted R beat of a clearing read (rd_cause_ack) lands on
+//            the same posedge as `fire', with gen == snap_gen so the clear is
+//            armed and only the next-state expression suppresses it.
+//    RACE-C  a RAISE write (0x1004 W) lands on the same posedge as a
+//            scheduled `fire': the write must win, or the host's next
+//            scheduled wake is silently cancelled.
+//
+//  The tie-breaks now live in the pending/payload/raise_armed next-state
+//  expressions (clr_cause, svc_*), not in statement order -- these tests are
+//  what keeps them there.
 //
 //  SPEC RULING for both (wavep-doorbell-spec-draft.md s1, "Read semantics"):
 //    * no-loss: "a raise concurrent with the clearing read MUST NOT be lost --
@@ -88,7 +95,7 @@ wire        rvalid;
 reg         rready  = 1'b0;
 
 wire [20:0] lw_raddr, lw_waddr;
-wire        lw_ren, lw_rd_ack, lw_write;
+wire        lw_ren, lw_rd_ack, lw_rd_word, lw_write;
 wire [31:0] lw_rdata, lw_wdata;
 wire  [3:0] lw_be;
 wire        doorbell;
@@ -106,7 +113,7 @@ lw_axi_regbus adapter
 	.rid(rid), .rdata(rdata), .rresp(rresp), .rlast(rlast),
 	.rvalid(rvalid), .rready(rready),
 	.lw_raddr(lw_raddr), .lw_ren(lw_ren), .lw_rd_ack(lw_rd_ack),
-	.lw_rdata(lw_rdata),
+	.lw_rd_word(lw_rd_word), .lw_rdata(lw_rdata),
 	.lw_waddr(lw_waddr), .lw_write(lw_write), .lw_wdata(lw_wdata),
 	.lw_be(lw_be)
 );
@@ -115,7 +122,7 @@ mister_doorbell dut
 (
 	.clk(clk), .reset(reset),
 	.lw_raddr(lw_raddr), .lw_ren(lw_ren), .lw_rd_ack(lw_rd_ack),
-	.lw_rdata(lw_rdata),
+	.lw_rd_word(lw_rd_word), .lw_rdata(lw_rdata),
 	.lw_waddr(lw_waddr), .lw_write(lw_write), .lw_wdata(lw_wdata),
 	.lw_be(lw_be),
 	.vsync(vsync), .doorbell(doorbell)
@@ -172,9 +179,11 @@ integer wd;
 // resolved on the SAME posedge inside the DUT.
 reg trial_hit_w = 1'b0;
 reg trial_hit_r = 1'b0;
+reg trial_hit_c = 1'b0;
 always @(posedge clk) begin
 	if (dut.wr_cause     && dut.fire) trial_hit_w <= 1'b1;
 	if (dut.rd_cause_ack && dut.fire) trial_hit_r <= 1'b1;
+	if (dut.wr_raise     && dut.fire) trial_hit_c <= 1'b1;
 end
 
 // --------------------------------------------------------------- bus tasks
@@ -248,11 +257,12 @@ task quiesce;
 endtask
 
 // --------------------------------------------------------------------- tests
-integer d, hits_w, hits_r, g0;
+integer d, hits_w, hits_r, hits_c, g0, w2;
 
 initial begin
 	hits_w = 0;
 	hits_r = 0;
+	hits_c = 0;
 	$display("== mister_doorbell_race_tb : ack-during-raise ==");
 
 	repeat (4) @(negedge clk);
@@ -317,8 +327,43 @@ initial begin
 	check(hits_r > 0, "RACE-B: sweep never hit the contended cycle (test vacuous)");
 	$display("RACE-B: %0d contended-cycle trials", hits_r);
 
-	if (errors == 0) $display("RACE-TB: PASS (%0d checks, %0d+%0d collisions)",
-	                          checks, hits_w, hits_r);
+	// -------------------------------------------------------------- RACE-C
+	// A RAISE write landing on the same posedge as a scheduled fire.  The
+	// write must WIN: the fire consumes the OLD payload, and the raise armed
+	// by that same write survives to fire later.  If the fire's disarm beats
+	// the write instead, the host's next scheduled wake never happens -- on an
+	// ack-paced loopback leg that presents as a stalled run, i.e. a false
+	// NO-GO on GO-2(a), and nothing else in tree can see it.
+	for (d = 0; d < 60; d = d + 1) begin
+		quiesce;
+		axi_rd(A_GEN); g0 = rd_data;
+		trial_hit_c = 1'b0;
+		axi_wr(A_RAISE, {16'd40, 16'hC1C1});   // fires 41 cyc after the W beat
+		repeat (d) @(negedge clk);
+		axi_wr(A_RAISE, {16'd20, 16'hD2D2});   // <- the re-arm, swept across it
+		if (trial_hit_c) begin
+			hits_c = hits_c + 1;
+			repeat (2) @(negedge clk);
+			check(doorbell === 1'b1, "RACE-C: the contended raise still fired");
+			axi_rd(A_CAUSE);
+			chk_eq(rd_data, {12'd0, 4'b0001, 16'hC1C1},
+			       "RACE-C: the fired cause carries the OLD payload");
+			w2 = 0;
+			while (doorbell !== 1'b1 && w2 < 80) begin w2 = w2 + 1; @(negedge clk); end
+			check(doorbell === 1'b1,
+			      "RACE-C: a re-arm written in the fire cycle is NOT cancelled");
+			axi_rd(A_CAUSE);
+			chk_eq(rd_data, {12'd0, 4'b0001, 16'hD2D2},
+			       "RACE-C: the re-armed raise carries the NEW payload");
+			axi_rd(A_GEN);
+			chk_eq(rd_data, g0 + 32'd2, "RACE-C: both raises counted");
+		end
+	end
+	check(hits_c > 0, "RACE-C: sweep never hit the contended cycle (test vacuous)");
+	$display("RACE-C: %0d contended-cycle trials", hits_c);
+
+	if (errors == 0) $display("RACE-TB: PASS (%0d checks, %0d+%0d+%0d collisions)",
+	                          checks, hits_w, hits_r, hits_c);
 	else             $display("RACE-TB: FAIL (%0d of %0d checks)", errors, checks);
 	$finish;
 end

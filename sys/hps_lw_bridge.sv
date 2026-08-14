@@ -28,16 +28,35 @@
 //     R beat: lw_rd_ack pulses exactly once per RVALID&RREADY, never on
 //     ARVALID.  Write side effects key off the accepted W beat.
 //
-//  !! ATOM PORT LIST PROVENANCE -- VERIFY BEFORE FIRST SYNTHESIS !!
-//  No Quartus install and no .qsys exists on the authoring machine, so the
+//  !! ATOM PORT LIST PROVENANCE -- BUILD GATE, NOT A SUGGESTION !!
+//  No Quartus install, no .qsys and no cyclonev_atoms.v exists anywhere on
+//  the authoring machine (verified: nothing in /mnt/source matches), so the
 //  port list of cyclonev_hps_interface_hps2fpga_light_weight below is
 //  transcribed from the canonical Qsys-generated hps instantiation
 //  (DE10-nano GHRD shape: lowercase port names, 21-bit address, 32-bit
-//  data, 12-bit IDs, AXI3 4-bit LEN).  Diff it against Quartus 17.0.2
-//  Standard's eda/sim_lib/cyclonev_atoms.v (or a throwaway Platform
-//  Designer generation) before building: a wrong port NAME fails loudly at
-//  elaboration (safe); a wrong WIDTH or direction builds a bridge that
-//  hangs the board (H-1 class).
+//  data, 12-bit IDs, AXI3 4-bit LEN).  Its shape is CONSISTENT with the LW
+//  bridge spec (2 MB / 32-bit) -- consistency is not verification, and
+//  nothing in this tree or any testbench can check it: the TBs deliberately
+//  elaborate lw_axi_regbus only (`-s <tb>`), never the atom.
+//
+//  Before the FIRST --really-program of any build containing this module,
+//  on the machine that has Quartus 17.0.2 Standard (menu.qsf pins
+//  LAST_QUARTUS_VERSION), ALL THREE of these must be done and the evidence
+//  filed beside the testbenches:
+//    1. Extract the module declaration from
+//       <quartus>/eda/sim_lib/cyclonev_atoms.v (or generate a throwaway
+//       Platform Designer HPS with the LW bridge enabled) and diff it
+//       against the instantiation below -- names, WIDTHS and directions.
+//    2. Confirm the atom has NO port that is absent here.  An extra real
+//       port left unconnected only WARNS; a wrong width is silently
+//       truncated/extended by named association and only warns too.  Those
+//       two are the hazards elaboration cannot catch.
+//    3. Grep the fitter report for the hps2fpga_light_weight instance and
+//       treat ANY port-width or unconnected-port warning on it as a STOP.
+//  Rationale: a wrong port NAME fails loudly at elaboration (safe); a wrong
+//  WIDTH or direction builds a bridge that hangs the board (H-1 class) --
+//  and the first LW-touching runbook step wedges the board with no console
+//  output, because the SPI core-identify check passes with a broken LW atom.
 //============================================================================
 
 module hps_lw_bridge
@@ -48,6 +67,7 @@ module hps_lw_bridge
 	output     [20:0] lw_raddr,     // byte address inside the 2MB window
 	output            lw_ren,       // fetch pulse (NO side effects allowed)
 	output            lw_rd_ack,    // accepted-R-beat pulse (side effects fire here)
+	output            lw_rd_word,   // this beat is a word-exact single access
 	input      [31:0] lw_rdata,     // combinational, must answer every lw_raddr
 
 	// simple synchronous register bus, write side
@@ -160,7 +180,7 @@ lw_axi_regbus adapter
 	.rvalid(rvalid), .rready(rready),
 
 	.lw_raddr(lw_raddr), .lw_ren(lw_ren), .lw_rd_ack(lw_rd_ack),
-	.lw_rdata(lw_rdata),
+	.lw_rd_word(lw_rd_word), .lw_rdata(lw_rdata),
 	.lw_waddr(lw_waddr), .lw_write(lw_write), .lw_wdata(lw_wdata),
 	.lw_be(lw_be)
 );
@@ -228,6 +248,7 @@ module lw_axi_regbus
 	output     [20:0] lw_raddr,
 	output            lw_ren,
 	output            lw_rd_ack,
+	output            lw_rd_word,
 	input      [31:0] lw_rdata,
 	output     [20:0] lw_waddr,
 	output            lw_write,
@@ -276,6 +297,13 @@ assign rlast     = (rbeat == rlen_q);
 assign lw_raddr  = raddr_q;
 assign lw_ren    = (rstate == R_FETCH);
 assign lw_rd_ack = rvalid & rready;       // side effects ONLY here
+// Word-exact access qualifier: single beat, 32-bit, word-aligned.  ARSIZE and
+// ARLEN are otherwise discarded on this register bus, which would make a byte
+// read of 0x1003 -- or any burst whose stepped address merely passes through a
+// read-to-clear word -- commit that word's clear while returning only a lane of
+// it.  Destructive-read registers gate their commit on this bit; the read data
+// itself is returned regardless, so H-1 (answer everything) is untouched.
+assign lw_rd_word = (rlen_q == 4'd0) & (rsize_q == 3'd2) & (raddr_q[1:0] == 2'd0);
 
 always @(posedge clk) begin
 	case (rstate)

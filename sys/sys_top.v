@@ -577,6 +577,20 @@ cyclonev_hps_interface_peripheral_uart uart
 wire doorbell_raise;
 wire [63:0] f2h_irq = {55'd0, doorbell_raise, 6'd0, video_sync, HDMI_TX_VS};
 `else
+// !! GO-3 OFF-ARM HAZARD -- READ BEFORE PROBING A MACRO-OFF BUILD !!
+// With MISTER_DOORBELL off this is bit-exact stock: no LW bridge exists, so
+// NOTHING in the fabric answers any offset of 0xFF200000/2MB.  The kernel
+// side is deployed unconditionally (mister_lw_window = uio8 maps the whole
+// window whatever rbf is loaded), so on THIS arm every LW access -- read or
+// write, including the ID/provenance read at 0x101C that is the obvious way
+// to ask "which arm is loaded?" -- is a silent, exception-free SoC hang
+// recoverable only by power cycle (H-1; 3 controlled events in the wave-1
+// hardware pass).
+// The ONLY safe build discriminator on the off arm is the SPI coretype /
+// version string.  Off-arm builds MUST NOT be probed via any LW read.
+// (The off arm stays bit-exact stock deliberately: it is the known-good
+// fallback image, and moving the bridge outside this ifdef would make both
+// arms depend on the same not-yet-verified HPS atom port list.)
 wire [63:0] f2h_irq = {video_sync,HDMI_TX_VS};
 `endif
 cyclonev_hps_interface_interrupts interrupts
@@ -591,7 +605,7 @@ cyclonev_hps_interface_interrupts interrupts
 // hps_lw_bridge answers the ENTIRE window unconditionally (H-1 law) and
 // is reset-independent; mister_doorbell state clears on core reset only.
 wire [20:0] db_lw_raddr, db_lw_waddr;
-wire        db_lw_ren, db_lw_rd_ack, db_lw_write;
+wire        db_lw_ren, db_lw_rd_ack, db_lw_rd_word, db_lw_write;
 wire [31:0] db_lw_rdata, db_lw_wdata;
 wire  [3:0] db_lw_be;
 
@@ -602,6 +616,7 @@ hps_lw_bridge hps_lw_bridge
 	.lw_raddr(db_lw_raddr),
 	.lw_ren(db_lw_ren),
 	.lw_rd_ack(db_lw_rd_ack),
+	.lw_rd_word(db_lw_rd_word),
 	.lw_rdata(db_lw_rdata),
 
 	.lw_waddr(db_lw_waddr),
@@ -618,6 +633,7 @@ mister_doorbell mister_doorbell
 	.lw_raddr(db_lw_raddr),
 	.lw_ren(db_lw_ren),
 	.lw_rd_ack(db_lw_rd_ack),
+	.lw_rd_word(db_lw_rd_word),
 	.lw_rdata(db_lw_rdata),
 
 	.lw_waddr(db_lw_waddr),

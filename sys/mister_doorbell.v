@@ -21,6 +21,11 @@
 //                       commit happens on the accepted R beat, and a raise
 //                       landing after the returned snapshot survives
 //                       COMPLETE (generation compare) -- spec s1 no-loss.
+//                       ONLY a word-exact access clears: single beat,
+//                       ARSIZE=2, word-aligned (lw_rd_word).  Sub-word
+//                       reads and burst beats stepping through this offset
+//                       return the data but commit NOTHING -- a diagnostic
+//                       sweep of the window cannot drain a live event.
 //                   W : force-clear (pilot bring-up escape hatch; a raise
 //                       in the same cycle still wins).
 //   0x1004  RAISE   W : [15:0] payload, [31:16] delay N in clk cycles;
@@ -29,19 +34,30 @@
 //                   R : {armed, 15'h0, countdown[15:0]}.
 //   0x1008  GEN     R : monotonic raise-generation counter (increments at
 //                       each line assert; GO-2(b) free-running compare).
+//                       FREE-RUNNING: never cleared by core reset, which
+//                       pulses on every OSD action -- a counter that
+//                       restarts at 0 makes "reset happened" and "no
+//                       raises since the last poll" indistinguishable and
+//                       reads as a false pass on the GO-2(b) loss gate.
 //   0x100C  TSTAMP  R : free-running cycle counter latched at last assert
-//                       (10 ns granularity at 100 MHz).
+//                       (10 ns granularity at 100 MHz).  Re-based to
+//                       CYCLES at reset, so the (CYCLES - TSTAMP) raise
+//                       age reads "time since reset" rather than a garbage
+//                       figure when no raise has happened yet.
 //   0x1010  CYCLES  R : the free-running cycle counter, live (wraps ~43 s).
 //   0x1014  FRAMES  R : {fcount[15:0], frame_div[15:0]}
 //                   W : [15:0] frame_div -- raise every N frames (vsync),
 //                       0 = off (DEFAULT).  [31:16] presets fcount.
 //                       The pilot's hardware-periodic trigger: lets the
 //                       ARM measure wake latency against vsync cadence
-//                       with zero Main changes.
+//                       with zero Main changes.  NOTE for G-F4 analysis:
+//                       the frame raise payload is fcount BEFORE the
+//                       increment, i.e. frame N carries N-1.
 //   0x1018  CTRL    RW: [0] ACK_PACED  -- next raise only after the
 //                       previous clearing read (GO-2(a): raises == drains
 //                       by construction; deferred raises are held, not
-//                       dropped, one deep per source),
+//                       dropped, one deep per source -- and each source
+//                       gets its OWN generation, see svc_* below),
 //                       [1] STORM_WEDGE -- wedge the line high (GO-4;
 //                       deliberate conformance violation for storm tests),
 //                       [2] STORM_AUTO  -- auto-raise every STORM_DIV
@@ -50,25 +66,48 @@
 //
 //  Reset: clears cause/pending/raise/control state ONLY -- the line is low
 //  and CAUSE reads 0 from configuration through reset release (spec s5.1,
-//  s5.4).  The bus response path itself lives in hps_lw_bridge and is
-//  reset-independent; reads here complete during reset by construction
-//  (combinational decode, never stalls).
+//  s5.4).  GEN/CYCLES/TSTAMP are deliberately outside it (above).  The bus
+//  response path itself lives in hps_lw_bridge and is reset-independent;
+//  reads here complete during reset by construction (combinational decode,
+//  never stalls).
+//
+//  The `reset` input is sysmem's reset_out, which is COMBINATIONAL over
+//  three terms (sysmem.sv: ~init_reset_n | ~hps_h2f_reset_n |
+//  reset_core_req), two of which are generated outside this clock domain
+//  (reset_core_req in the FPGA_CLK2_50 domain, the HPS terms in the HPS
+//  domain).  It is therefore asynchronous to clk_100m and is 2-FF
+//  synchronized here before use -- the same idiom sysmem.sv applies to the
+//  very same signal on this very same clock for the vbuf terminator.
 //
 //  vsync is asynchronous (hdmi_tx_clk domain).  The sys_top.sdc exclusive
 //  clock groups cut this path, so TimeQuest neither reports nor protects
 //  it: the 2-FF synchronizer below is the required manual CDC (single
-//  bit only -- nothing multi-bit crosses in).
+//  bit only -- nothing multi-bit crosses in).  Both synchronizers carry
+//  SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS because menu.qsf
+//  enables register duplication and retiming project-wide: Quartus exempts
+//  identified synchronizer chains from those transforms, and under the SDC's
+//  -exclusive clock groups automatic identification cannot be relied on.
+//
+//  ORDER-INDEPENDENCE (do not undo): every register below is written by
+//  exactly ONE statement, and the raise-beats-clear / write-beats-fire
+//  tie-breaks live inside those expressions (clr_cause, svc_*, wr_*).
+//  Nothing here depends on the order of statements in the always block --
+//  an earlier revision leaned on "the fire block is last", which a
+//  reorder or a zero-wait-state bridge rewrite silently breaks, and which
+//  no test in tree could see.  tb/mister_doorbell_race_tb.v pins the three
+//  contended cycles (RACE-A/B/C).
 //============================================================================
 
 module mister_doorbell #(parameter STORM_DIV = 32'd100000)
 (
 	input             clk,        // clk_100m == h2f_user0_clk
-	input             reset,      // clears doorbell state only, never the bus
+	input             reset,      // async (see header); clears doorbell state only
 
 	// LW register bus (from hps_lw_bridge)
 	input      [20:0] lw_raddr,
 	input             lw_ren,     // fetch: NO side effects
 	input             lw_rd_ack,  // accepted R beat: read-to-clear commits
+	input             lw_rd_word, // this read is single-beat, 32-bit, aligned
 	output reg [31:0] lw_rdata,   // combinational, answers EVERY offset
 	input      [20:0] lw_waddr,
 	input             lw_write,   // accepted W beat
@@ -84,8 +123,8 @@ localparam [15:0] BLOCK_SEL = 16'h0080;   // byte 0x1000 >> 5: claims 0x1000..0x
 // register state
 reg        pending       = 1'b0;
 reg [15:0] payload       = 16'd0;
-reg [31:0] gen           = 32'd0;
-reg [31:0] snap_gen      = 32'd0;
+reg [31:0] gen           = 32'd0;   // free-running, never reset (GO-2(b))
+reg [31:0] snap_gen      = 32'd0;   // bus-side, reset-independent
 reg [31:0] tstamp        = 32'd0;
 reg [31:0] cycles        = 32'd0;   // free-running, never reset
 reg        raise_armed   = 1'b0;
@@ -102,15 +141,32 @@ reg        man_deferred  = 1'b0;
 reg        frm_deferred  = 1'b0;
 reg        stm_deferred  = 1'b0;
 
-// vsync CDC (2-FF) + edge detect; free-running, never reset
-reg vs0 = 1'b0, vs1 = 1'b0, vs2 = 1'b0;
+// reset CDC (2-FF).  reset_out is combinational over async terms; see header.
+// Held asserted from configuration by the initializers, so the block cannot
+// raise before the first synchronized release (spec s5.1 drive-low).
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg reset_0 = 1'b1;
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg reset_1 = 1'b1;
+wire reset_s = reset_1;
+
+// vsync CDC (2-FF) + edge detect; free-running, never reset.  vs0/vs1 are the
+// synchronizer chain (attributed); vs2 is the edge-detect delay of an already
+// resolved sample, not part of the chain.
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg vs0 = 1'b0;
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg vs1 = 1'b0;
+reg vs2 = 1'b0;
 wire frame_tick = vs1 & ~vs2;
 
 // decode
 wire        rsel = (lw_raddr[20:5] == BLOCK_SEL);
 wire        wsel = (lw_waddr[20:5] == BLOCK_SEL);
-wire        rd_cause_fetch = lw_ren    & rsel & (lw_raddr[4:2] == 3'd0);
-wire        rd_cause_ack   = lw_rd_ack & rsel & (lw_raddr[4:2] == 3'd0);
+wire        cause_off = (lw_raddr[4:2] == 3'd0);
+// Read-to-clear is defined on the host's 32-bit cause read.  Requiring
+// lw_rd_word keeps sub-word reads and burst beats that merely step through
+// 0x1000 non-destructive: they return data (H-1 still answers everything)
+// but commit no clear, so no diagnostic sweep of the window can silently
+// drain a live event and leave the payload unrecoverable.
+wire        rd_cause_fetch = lw_ren    & rsel & cause_off & lw_rd_word;
+wire        rd_cause_ack   = lw_rd_ack & rsel & cause_off & lw_rd_word;
 wire        wr_cause  = lw_write & wsel & (lw_waddr[4:2] == 3'd0);
 wire        wr_raise  = lw_write & wsel & (lw_waddr[4:2] == 3'd1);
 wire        wr_frames = lw_write & wsel & (lw_waddr[4:2] == 3'd5);
@@ -131,7 +187,32 @@ wire blocked     = ack_paced & pending;
 wire want_manual = manual_hit | man_deferred;
 wire want_frame  = frame_hit  | frm_deferred;
 wire want_storm  = storm_hit  | stm_deferred;
-wire fire        = ~blocked & (want_manual | want_frame | want_storm);
+wire fire        = ~reset_s & ~blocked & (want_manual | want_frame | want_storm);
+
+// ONE source is serviced per raise, by fixed priority.  The others stay
+// deferred and take their OWN generation on a later cycle (ACK_PACED: on a
+// later drain) -- that is what "one deep per source" means, and it keeps a
+// concurrently-armed frame cadence from being silently swallowed by a manual
+// raise, which is exactly the puncture G-F4 would otherwise measure.
+wire svc_manual = fire &  want_manual;
+wire svc_frame  = fire & ~want_manual &  want_frame;
+wire svc_storm  = fire & ~want_manual & ~want_frame & want_storm;
+
+wire [15:0] fire_payload = svc_manual ? raise_payload :
+                           svc_frame  ? fcount        : gen[15:0];
+
+// The clearing side.  A raise ALWAYS beats a concurrent clear: this is the
+// spec s1 no-loss rule at the contended cycle, and it is expressed here (in
+// the pending/payload next-state) rather than by statement order.
+wire clr_cause = (rd_cause_ack & (gen == snap_gen)) | wr_cause;
+
+// next-state helpers so every register has exactly one assignment
+wire [15:0] dec_cnt      = (raise_armed && raise_cnt != 16'd0) ? raise_cnt - 16'd1
+                                                              : raise_cnt;
+wire [15:0] fcount_inc   = frame_tick ? fcount + 16'd1 : fcount;
+wire [15:0] frame_ctr_nx = frame_tick ? (((frame_div == 16'd0) | frame_hit) ? 16'd0
+                                                                           : frame_ctr + 16'd1)
+                                      : frame_ctr;
 
 // read mux: combinational, total -- every offset of the 2MB answers
 always @(*) begin
@@ -151,18 +232,28 @@ always @(*) begin
 end
 
 always @(posedge clk) begin
-	// free-running observables and the CDC chain: never reset
+	// free-running observables and both CDC chains: never reset
 	cycles <= cycles + 32'd1;
+	reset_0 <= reset;
+	reset_1 <= reset_0;
 	vs0    <= vsync;
 	vs1    <= vs0;
 	vs2    <= vs1;
 
-	if (reset) begin
+	// GEN is monotonic across core reset (OSD actions pulse it); `fire' is
+	// already reset-gated, so it simply stops counting while reset is held.
+	gen <= gen + {31'd0, fire};
+
+	// TSTAMP: latched at each assert, and re-based at reset so the host's
+	// (CYCLES - TSTAMP) age is "time since reset" instead of garbage.
+	if (fire | reset_s) tstamp <= cycles;
+
+	// bus-side snapshot: reset-independent, like the rest of the read path
+	if (rd_cause_fetch) snap_gen <= gen;
+
+	if (reset_s) begin
 		pending      <= 1'b0;
 		payload      <= 16'd0;
-		gen          <= 32'd0;
-		snap_gen     <= 32'd0;
-		tstamp       <= 32'd0;
 		raise_armed  <= 1'b0;
 		raise_cnt    <= 16'd0;
 		raise_payload<= 16'd0;
@@ -178,70 +269,42 @@ always @(posedge clk) begin
 		stm_deferred <= 1'b0;
 	end
 	else begin
-		// ---- timers / counters -------------------------------------
-		if (raise_armed && raise_cnt != 16'd0) raise_cnt <= raise_cnt - 16'd1;
+		// ---- cause word: raise wins the tie, structurally --------------
+		pending <= fire | (pending & ~clr_cause);
+		payload <= fire      ? fire_payload :
+		           clr_cause ? 16'd0        : payload;
 
-		if (frame_tick) begin
-			fcount <= fcount + 16'd1;
-			if (frame_div == 16'd0) frame_ctr <= 16'd0;
-			else if (frame_hit)     frame_ctr <= 16'd0;
-			else                    frame_ctr <= frame_ctr + 16'd1;
+		// ---- deferrals: one deep PER SOURCE, cleared only when serviced
+		man_deferred <= want_manual & ~svc_manual;
+		frm_deferred <= want_frame  & ~svc_frame;
+		stm_deferred <= want_storm  & ~svc_storm;
+
+		// ---- manual raise: a RAISE write in the fire cycle wins --------
+		raise_armed <= wr_raise | (raise_armed & ~svc_manual);
+		if (wr_raise) begin
+			raise_cnt[7:0]      <= lw_be[2] ? lw_wdata[23:16] : dec_cnt[7:0];
+			raise_cnt[15:8]     <= lw_be[3] ? lw_wdata[31:24] : dec_cnt[15:8];
+			if (lw_be[0]) raise_payload[7:0]  <= lw_wdata[7:0];
+			if (lw_be[1]) raise_payload[15:8] <= lw_wdata[15:8];
 		end
+		else raise_cnt <= dec_cnt;
 
+		// ---- frame trigger: a FRAMES write in the tick cycle wins ------
+		if (wr_frames) begin
+			fcount[7:0]      <= lw_be[2] ? lw_wdata[23:16] : fcount_inc[7:0];
+			fcount[15:8]     <= lw_be[3] ? lw_wdata[31:24] : fcount_inc[15:8];
+			if (lw_be[0]) frame_div[7:0]  <= lw_wdata[7:0];
+			if (lw_be[1]) frame_div[15:8] <= lw_wdata[15:8];
+		end
+		else fcount <= fcount_inc;
+		frame_ctr <= wr_frames ? 16'd0 : frame_ctr_nx;
+
+		// ---- storm divider --------------------------------------------
 		if (storm_auto) storm_ctr <= (storm_ctr == 32'd0) ? (STORM_DIV - 32'd1)
 		                                                  : (storm_ctr - 32'd1);
 		else            storm_ctr <= 32'd0;
 
-		// ---- deferral bookkeeping (held, not dropped; one deep) ----
-		if (blocked) begin
-			if (manual_hit) man_deferred <= 1'b1;
-			if (frame_hit)  frm_deferred <= 1'b1;
-			if (storm_hit)  stm_deferred <= 1'b1;
-		end
-
-		// ---- clearing side: accepted R beat only (never ARVALID) ---
-		// snapshot generation at fetch; commit the whole-word clear at
-		// the accepted beat only if no raise landed since the snapshot
-		// (spec s1 no-loss: the newer complete value survives, never a
-		// merge/residue).
-		if (rd_cause_fetch) snap_gen <= gen;
-		if (rd_cause_ack && (gen == snap_gen)) begin
-			pending <= 1'b0;
-			payload <= 16'd0;
-		end
-		if (wr_cause) begin                    // pilot force-clear
-			pending <= 1'b0;
-			payload <= 16'd0;
-		end
-
-		// ---- raise: LAST, so a same-cycle raise beats any clear ----
-		if (fire) begin
-			pending <= 1'b1;
-			payload <= want_manual ? raise_payload :
-			           want_frame  ? fcount       : gen[15:0];
-			gen     <= gen + 32'd1;
-			tstamp  <= cycles;
-			if (want_manual) begin raise_armed <= 1'b0; man_deferred <= 1'b0; end
-			if (want_frame)  frm_deferred <= 1'b0;
-			if (want_storm)  stm_deferred <= 1'b0;
-		end
-
-		// ---- register writes: accepted W beat, byte-enable gated ---
-		// (after the fire block: a re-arm written in the fire cycle wins)
-		if (wr_raise) begin
-			if (lw_be[0]) raise_payload[7:0]  <= lw_wdata[7:0];
-			if (lw_be[1]) raise_payload[15:8] <= lw_wdata[15:8];
-			if (lw_be[2]) raise_cnt[7:0]      <= lw_wdata[23:16];
-			if (lw_be[3]) raise_cnt[15:8]     <= lw_wdata[31:24];
-			raise_armed <= 1'b1;
-		end
-		if (wr_frames) begin
-			if (lw_be[0]) frame_div[7:0]  <= lw_wdata[7:0];
-			if (lw_be[1]) frame_div[15:8] <= lw_wdata[15:8];
-			if (lw_be[2]) fcount[7:0]     <= lw_wdata[23:16];
-			if (lw_be[3]) fcount[15:8]    <= lw_wdata[31:24];
-			frame_ctr <= 16'd0;
-		end
+		// ---- control ---------------------------------------------------
 		if (wr_ctrl && lw_be[0]) begin
 			ack_paced   <= lw_wdata[0];
 			storm_wedge <= lw_wdata[1];

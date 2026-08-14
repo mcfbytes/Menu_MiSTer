@@ -39,7 +39,15 @@
 //       (held, not dropped); each drain releases exactly one.
 //   T8  storm modes (GO-4): auto-raise cadence at STORM_DIV; wedge-high
 //       overrides with CAUSE == 0; both clear.
-//   T9  force-clear write; reset during pending drops the line.
+//   T10 destructive-read discipline: only a word-exact single beat commits
+//       the read-to-clear.  Byte / halfword / unaligned reads and burst
+//       beats stepping through 0x1000 answer but must NOT drain the event.
+//   T11 deferrals are one deep PER SOURCE: a manual raise and a frame raise
+//       deferred at once consume two generations, not one (the frame
+//       cadence G-F4 measures must not be swallowed).
+//   T9  force-clear write; reset during pending drops the line (through the
+//       2-FF reset synchronizer); GEN is monotonic ACROSS reset and TSTAMP
+//       is re-based at reset; raises resume afterwards.
 //============================================================================
 
 `timescale 1ns/1ps
@@ -86,7 +94,7 @@ reg         rready  = 1'b0;
 
 // ------------------------------------------------------------- register bus
 wire [20:0] lw_raddr, lw_waddr;
-wire        lw_ren, lw_rd_ack, lw_write;
+wire        lw_ren, lw_rd_ack, lw_rd_word, lw_write;
 wire [31:0] lw_rdata, lw_wdata;
 wire  [3:0] lw_be;
 wire        doorbell;
@@ -110,7 +118,7 @@ lw_axi_regbus adapter
 	.rvalid(rvalid), .rready(rready),
 
 	.lw_raddr(lw_raddr), .lw_ren(lw_ren), .lw_rd_ack(lw_rd_ack),
-	.lw_rdata(lw_rdata),
+	.lw_rd_word(lw_rd_word), .lw_rdata(lw_rdata),
 	.lw_waddr(lw_waddr), .lw_write(lw_write), .lw_wdata(lw_wdata),
 	.lw_be(lw_be)
 );
@@ -124,6 +132,7 @@ mister_doorbell #(.STORM_DIV(32'd50)) dut
 	.lw_raddr(lw_raddr),
 	.lw_ren(lw_ren),
 	.lw_rd_ack(lw_rd_ack),
+	.lw_rd_word(lw_rd_word),
 	.lw_rdata(lw_rdata),
 	.lw_waddr(lw_waddr),
 	.lw_write(lw_write),
@@ -239,6 +248,28 @@ task axi_rd;
 	end
 endtask
 
+// single-beat read with an explicit ARSIZE / raw address: the shape a
+// diagnostic peek or a debugger takes.  Anything that is not size=2 and
+// word-aligned must be NON-DESTRUCTIVE on a read-to-clear register (T10).
+task axi_rd_size;
+	input [20:0] addr;
+	input  [2:0] size;
+	begin
+		@(negedge clk);
+		araddr  = addr; arlen = 4'd0; arsize = size; arburst = 2'b01;
+		arid    = arid + 12'd1;
+		arvalid = 1'b1;
+		`WATCHDOG(!arready, "ARREADY(size)")
+		@(posedge clk); #1 arvalid = 1'b0;
+		@(negedge clk);
+		`WATCHDOG(!rvalid, "RVALID(size)")
+		rready  = 1'b1;
+		rd_data = rdata;
+		chk_eq({30'd0, rresp}, 32'd0, "sub-word read must still be answered");
+		@(posedge clk); #1 rready = 1'b0;
+	end
+endtask
+
 // burst read into rbuf[]; checks RLAST placement and beat count
 task axi_rd_burst;
 	input [20:0] addr;
@@ -351,7 +382,14 @@ initial begin
 	repeat (5) @(negedge clk);
 	check(doorbell === 1'b0, "T1: doorbell LOW after reset release");
 	axi_rd(A_CAUSE);  chk_eq(rd_data, 32'h0, "T1: CAUSE==0 after reset (zero iff idle)");
-	axi_rd(A_GEN);    chk_eq(rd_data, 32'h0, "T1: GEN==0 after reset");
+	axi_rd(A_GEN);    chk_eq(rd_data, 32'h0, "T1: GEN==0 at power-up (no raise yet)");
+	// TSTAMP is re-based to CYCLES at reset (never zeroed against a
+	// free-running CYCLES), so the host's (CYCLES - TSTAMP) raise age is
+	// "time since reset" and not a garbage figure.
+	axi_rd(A_TSTAMP); t_rise = rd_data;
+	axi_rd(A_CYCLES);
+	check(t_rise != 0,  "T1: TSTAMP re-based at reset, not zeroed");
+	check(rd_data > t_rise, "T1: CYCLES ahead of the re-based TSTAMP");
 	axi_rd(A_FRAMES); chk_eq(rd_data, 32'h0, "T1: FRAMES==0 after reset (trigger off)");
 	axi_rd(A_CTRL);   chk_eq(rd_data, 32'h0, "T1: CTRL==0 after reset");
 
@@ -365,7 +403,7 @@ initial begin
 			A_CAUSE:  sweep_exp = 32'h0;
 			A_RAISE:  sweep_exp = 32'h0;
 			A_GEN:    sweep_exp = 32'h0;
-			A_TSTAMP: sweep_exp = 32'h0;
+			A_TSTAMP: sweep_exp = rd_data;   // re-based at reset: any value legal
 			A_CYCLES: sweep_exp = rd_data;   // free-running: any value legal
 			A_FRAMES: sweep_exp = 32'h0;
 			A_CTRL:   sweep_exp = 32'h0;
@@ -386,9 +424,10 @@ initial begin
 	chk_eq(rbuf[1], DFLT,     "T5: INCR beat1 (unclaimed)");
 	chk_eq(rbuf[2], 32'h0,    "T5: INCR beat2 == CAUSE");
 	chk_eq(rbuf[3], 32'h0,    "T5: INCR beat3 == RAISE");
+	axi_rd(A_TSTAMP); t_rise = rd_data;                // stable until the next raise
 	axi_rd_burst(A_GEN, 4'd3, 3'd2, 2'b10);            // WRAP inside the page
 	chk_eq(rbuf[0], 32'h0,    "T5: WRAP beat0 == GEN");
-	chk_eq(rbuf[1], 32'h0,    "T5: WRAP beat1 == TSTAMP");
+	chk_eq(rbuf[1], t_rise,   "T5: WRAP beat1 == TSTAMP");
 	chk_eq(rbuf[2], 32'h0,    "T5: WRAP beat2 == CAUSE (wrapped)");
 	chk_eq(rbuf[3], 32'h0,    "T5: WRAP beat3 == RAISE");
 	axi_rd_burst(A_ID, 4'd2, 3'd2, 2'b00);             // FIXED: same word x3
@@ -540,6 +579,65 @@ initial begin
 	axi_wr(A_CTRL, 32'h0);
 	wait_doorbell(1'b0, 4);
 
+	// ---------------- T10: destructive-read discipline ---------------------
+	// Read-to-clear is defined on the host's 32-bit cause read.  A sub-word
+	// read, an unaligned read, or a burst beat that merely steps through
+	// 0x1000 must return data (H-1) but commit NOTHING: otherwise one stray
+	// diagnostic sweep of the window is an event-loss primitive, and a
+	// sub-word one is unrecoverable (it clears the whole word while
+	// returning a lane of it).
+	axi_wr(A_RAISE, {16'd0, 16'hD1D1});
+	wait_doorbell(1'b1, 20);
+	axi_rd_size(21'h001003, 3'd0);                     // BYTE read of CAUSE+3
+	repeat (3) @(negedge clk);
+	check(doorbell === 1'b1, "T10: byte read of CAUSE must NOT clear the event");
+	axi_rd_size(21'h001002, 3'd1);                     // HALFWORD read of CAUSE+2
+	repeat (3) @(negedge clk);
+	check(doorbell === 1'b1, "T10: halfword read of CAUSE must NOT clear");
+	axi_rd_size(21'h001002, 3'd2);                     // word size, UNALIGNED
+	repeat (3) @(negedge clk);
+	check(doorbell === 1'b1, "T10: unaligned word read of CAUSE must NOT clear");
+	axi_rd_burst(21'h000FF8, 4'd3, 3'd2, 2'b01);       // INCR burst INTO the page
+	chk_eq(rbuf[2], {12'd0, 4'b0001, 16'hD1D1},
+	       "T10: burst beat still returns the live cause word");
+	repeat (3) @(negedge clk);
+	check(doorbell === 1'b1, "T10: burst crossing CAUSE must NOT clear the event");
+	axi_rd(A_CAUSE);                                   // the word-exact read DOES
+	chk_eq(rd_data, {12'd0, 4'b0001, 16'hD1D1},
+	       "T10: payload intact after the non-destructive reads");
+	wait_doorbell(1'b0, 2);
+	check(waited <= 2, "T10: word-exact read still clears normally");
+
+	// ---------------- T11: deferrals are one deep PER SOURCE ---------------
+	// Two sources deferred at once must consume TWO generations, not one:
+	// a manual raise must not silently swallow the frame cadence G-F4 is
+	// measuring.  Priority is manual > frame > storm; the unserviced source
+	// stays deferred and takes its own generation on the next drain.
+	axi_wr(A_CTRL, 32'h1);                             // ACK_PACED
+	axi_wr(A_FRAMES, 32'h0000_0001);                   // fcount=0, div=1
+	axi_rd(A_GEN); g0 = rd_data;
+	axi_wr(A_RAISE, {16'd0, 16'h7001});                // manual #1 fires
+	wait_doorbell(1'b1, 20);
+	pulse_frames(2);                                   // both coalesce: ONE deferred frame
+	axi_wr(A_RAISE, {16'd0, 16'h7002});                // manual #2 defers
+	repeat (20) @(negedge clk);
+	axi_rd(A_GEN);
+	chk_eq(rd_data, g0 + 32'd1, "T11: nothing else fired while pending");
+	axi_rd(A_CAUSE);
+	chk_eq(rd_data, {12'd0, 4'b0001, 16'h7001}, "T11: drain 1 = manual #1");
+	wait_doorbell(1'b1, 10);
+	axi_rd(A_CAUSE);
+	chk_eq(rd_data, {12'd0, 4'b0001, 16'h7002}, "T11: drain 2 = manual #2 (priority)");
+	wait_doorbell(1'b1, 10);
+	axi_rd(A_CAUSE);
+	chk_eq(rd_data, {12'd0, 4'b0001, 16'd2},
+	       "T11: drain 3 = the frame raise, NOT swallowed (payload = fcount at fire)");
+	wait_doorbell(1'b0, 2);
+	axi_rd(A_GEN);
+	chk_eq(rd_data, g0 + 32'd3, "T11: 1 manual + 2 frames + 1 manual == 3 generations");
+	axi_wr(A_FRAMES, 32'h0);
+	axi_wr(A_CTRL, 32'h0);
+
 	// ---------------- T9: force-clear; reset drops the line ----------------
 	axi_wr(A_RAISE, {16'd0, 16'hF0F0});
 	wait_doorbell(1'b1, 20);
@@ -547,18 +645,47 @@ initial begin
 	wait_doorbell(1'b0, 4);
 	axi_rd(A_CAUSE);
 	chk_eq(rd_data, 32'h0, "T9: force-clear empties the cause word");
+	axi_rd(A_GEN); g0 = rd_data;
 	axi_wr(A_RAISE, {16'd0, 16'h0F0F});
 	wait_doorbell(1'b1, 20);
-	@(negedge clk) reset = 1'b1;
-	repeat (3) @(negedge clk);
-	check(doorbell === 1'b0, "T9: reset drops the line");
+	@(negedge clk) reset = 1'b1;                       // async assert, mid-cycle
+	// `reset' is sysmem's reset_out: combinational over terms generated in
+	// the FPGA_CLK2_50 and HPS domains, i.e. asynchronous to this clock.  It
+	// MUST be 2-FF synchronized before use (sysmem.sv does exactly this for
+	// the same signal on this same clock).  Simulation cannot show
+	// metastability, but it can pin the synchronizer's existence: a raw
+	// sample would clear state on the very next edge.
+	@(negedge clk);
+	check(doorbell === 1'b1, "T9: reset is NOT sampled raw (1st sync stage)");
+	@(negedge clk);
+	check(doorbell === 1'b1, "T9: reset is 2-FF synchronized (2nd sync stage)");
+	repeat (4) @(negedge clk);
+	check(doorbell === 1'b0, "T9: reset drops the line (through the 2-FF sync)");
 	axi_rd(A_CAUSE);
 	chk_eq(rd_data, 32'h0, "T9: CAUSE zero under post-event reset");
 	@(negedge clk) reset = 1'b0;
-	repeat (3) @(negedge clk);
+	repeat (6) @(negedge clk);
+	// GEN is the GO-2(b) free-running compare and core reset pulses on every
+	// OSD action: a counter that restarts at 0 makes "reset happened" and "no
+	// raises since the last poll" indistinguishable, i.e. a false pass.
 	axi_rd(A_GEN);
-	chk_eq(rd_data, 32'h0, "T9: GEN cleared by reset");
+	chk_eq(rd_data, g0 + 32'd1, "T9: GEN is monotonic ACROSS reset (not cleared)");
 	check(doorbell === 1'b0, "T9: line stays low after reset release");
+	// TSTAMP is re-based at reset, so the (CYCLES - TSTAMP) raise age reads
+	// "time since reset" rather than a garbage figure against free-running
+	// CYCLES.  (t_rise/i reused as scratch.)
+	axi_rd(A_TSTAMP); t_rise = rd_data;
+	axi_rd(A_CYCLES); i      = rd_data;
+	check(i > t_rise,        "T9: CYCLES still ahead of TSTAMP after reset");
+	check((i - t_rise) < 500, "T9: post-reset raise age is sane, not CYCLES-vs-zero");
+	// and the block still works after the reset
+	axi_wr(A_RAISE, {16'd0, 16'h9A9A});
+	wait_doorbell(1'b1, 20);
+	axi_rd(A_CAUSE);
+	chk_eq(rd_data, {12'd0, 4'b0001, 16'h9A9A}, "T9: raises resume after reset");
+	axi_rd(A_GEN);
+	chk_eq(rd_data, g0 + 32'd2, "T9: GEN continued from its pre-reset value");
+	wait_doorbell(1'b0, 2);
 
 	// ------------------------------------------------------------- verdict
 	if (errors == 0) $display("TB: PASS (%0d checks)", checks);
