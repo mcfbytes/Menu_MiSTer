@@ -12,6 +12,25 @@ set_global_assignment -name VERILOG_MACRO "MENU_CORE=1"
 
 # Wave-P doorbell pilot (GO-3 A/B knob: same tree, macro on/off).
 # Off -> f2h_irq reverts to the stock 2-bit concat and no LW bridge exists.
+#
+# !! OFF-ARM (macro removed or =0) IS NOT PROBE-SAFE !!
+#   The kernel side is deployed unconditionally -- mister_lw_window (uio8)
+#   maps 0xFF200000/2MB no matter which rbf is loaded.  On the off arm no
+#   fabric slave answers ANY offset of that window, and an unanswered LW
+#   access is a silent, exception-free, power-cycle-only SoC hang (H-1).
+#   That includes the ID/provenance read at 0x101C -- the natural way to ask
+#   "which arm is loaded?" IS the hang.  Discriminate arms by the SPI
+#   coretype/version string ONLY; no LW touch of any kind on an off-arm
+#   build, bursts entering the window from below included.
+#
+# !! ON-ARM PRE-BUILD GATE !!
+#   Before the first --really-program of any MISTER_DOORBELL=1 build, the
+#   cyclonev_hps_interface_hps2fpga_light_weight port list in
+#   sys/hps_lw_bridge.sv must be diffed against this Quartus install's
+#   eda/sim_lib/cyclonev_atoms.v, and the fitter report checked for
+#   port-width / unconnected-port warnings on that instance.  The header of
+#   sys/hps_lw_bridge.sv carries the three-step checklist: a wrong port
+#   width builds a board-hanging bridge and only warns.
 set_global_assignment -name VERILOG_MACRO "MISTER_DOORBELL=1"
 
 set_global_assignment -name TOP_LEVEL_ENTITY sys_top
