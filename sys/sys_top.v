@@ -570,11 +570,65 @@ cyclonev_hps_interface_peripheral_uart uart
 	.txd(uart_txd)
 );
 
+`ifdef MISTER_DOORBELL
+// Wave-P pilot: doorbell line at f2h_irq[8] (GIC SPI 48 = uio0 =
+// mister_doorbell1 under the revised G-D1 DTS). Bits [1:0] stay bit-exact
+// stock; bits [7:2] (platform reserve) and [63:9] stay hard zero.
+wire doorbell_raise;
+wire [63:0] f2h_irq = {55'd0, doorbell_raise, 6'd0, video_sync, HDMI_TX_VS};
+`else
 wire [63:0] f2h_irq = {video_sync,HDMI_TX_VS};
+`endif
 cyclonev_hps_interface_interrupts interrupts
 (
 	.irq(f2h_irq)
 );
+
+`ifdef MISTER_DOORBELL
+////////////////////  DOORBELL PILOT (Wave-P G-F1)  ///////////////////
+// lwhps2fpga bridge (0xFF200000, 2 MB) + pilot doorbell register file,
+// both on clk_100m (h2f_user0_clk, SDC-constrained, always running).
+// hps_lw_bridge answers the ENTIRE window unconditionally (H-1 law) and
+// is reset-independent; mister_doorbell state clears on core reset only.
+wire [20:0] db_lw_raddr, db_lw_waddr;
+wire        db_lw_ren, db_lw_rd_ack, db_lw_write;
+wire [31:0] db_lw_rdata, db_lw_wdata;
+wire  [3:0] db_lw_be;
+
+hps_lw_bridge hps_lw_bridge
+(
+	.clk(clk_100m),
+
+	.lw_raddr(db_lw_raddr),
+	.lw_ren(db_lw_ren),
+	.lw_rd_ack(db_lw_rd_ack),
+	.lw_rdata(db_lw_rdata),
+
+	.lw_waddr(db_lw_waddr),
+	.lw_write(db_lw_write),
+	.lw_wdata(db_lw_wdata),
+	.lw_be(db_lw_be)
+);
+
+mister_doorbell mister_doorbell
+(
+	.clk(clk_100m),
+	.reset(reset),
+
+	.lw_raddr(db_lw_raddr),
+	.lw_ren(db_lw_ren),
+	.lw_rd_ack(db_lw_rd_ack),
+	.lw_rdata(db_lw_rdata),
+
+	.lw_waddr(db_lw_waddr),
+	.lw_write(db_lw_write),
+	.lw_wdata(db_lw_wdata),
+	.lw_be(db_lw_be),
+
+	.vsync(HDMI_TX_VS),
+	.doorbell(doorbell_raise)
+);
+`endif
 
 ///////////////////////////  RESET  ///////////////////////////////////
 
