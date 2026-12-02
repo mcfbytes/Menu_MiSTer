@@ -58,13 +58,20 @@ assign LED_POWER[0]= FB ? led[2] : act_cnt2[26] ? act_cnt2[25:18] > act_cnt2[7:0
 
 `include "build_id.v" 
 localparam CONF_STR = {
+`ifdef MISTER_LW
+	"MENU;", `SYS_LW_CAPS "UART31250,MIDI;",
+`else
 	"MENU;UART31250,MIDI;",
+`endif
 	"-  ;",
 	"V,v",`BUILD_DATE 
 };
 
 wire forced_scandoubler;
 wire [31:0] status;
+`ifdef MISTER_DE25
+wire clk_sys;   // MISTER_DE25: declared before hps_io's port list reads it (Quartus Prime Pro: Warning 16746)
+`endif
 
 hps_io #(.CONF_STR(CONF_STR)) hps_io
 (
@@ -76,7 +83,11 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 
 ////////////////////   CLOCKS   ///////////////////
+`ifdef MISTER_DE25
+wire locked;
+`else
 wire locked, clk_sys;
+`endif
 pll pll
 (
 	.refclk(CLK_50M),
@@ -93,6 +104,7 @@ pll pll
 //    SDRAM and DDR3 RAM are being cleared while this core is working.
 //    some cores behave incorrectly if started with non-clean RAM.
 
+`ifndef MISTER_DE25
 sdram sdr
 (
 	.*,
@@ -106,6 +118,7 @@ sdram sdr
 	.we(sdram_we),
 	.ready(sdram_ready)
 );
+`endif
 
 reg  [26:0] sdram_addr;
 wire        sdram_ready;
@@ -115,8 +128,20 @@ reg         sdram_we;
 reg         sdram_rd;
 reg  [15:0] cfg = 0;
 
+`ifdef MISTER_DE25
+// MISTER_DE25: no SDRAM on this board. The ports are tied off and the probe below finds no chip (cfg[2:0] = 0),
+// then goes on to clear DDR, as on a DE10 without an SDRAM board.
+assign {SDRAM_DQ, SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH, SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = 'Z;
+assign sdram_ready = 1;
+assign sdram_dout  = 0;
+// MISTER_DE25: at module scope, since Quartus Prime Pro re-applies an initial value declared inside an always
+// block on every clock (Warning 16754).
+reg [4:0] state = 0;
+`endif
 always @(posedge clk_sys) begin
+`ifndef MISTER_DE25
 	reg [4:0] state = 0;
+`endif
 
 	sdram_rd <= 0;
 	sdram_we <= 0;
@@ -218,8 +243,13 @@ ddram ddr
 reg        we;
 reg [28:0] addr = 0;
 
+`ifdef MISTER_DE25
+reg [4:0] cnt = 9;   // MISTER_DE25: module scope (Warning 16754)
+`endif
 always @(posedge clk_sys) begin
+`ifndef MISTER_DE25
 	reg [4:0] cnt = 9;
+`endif
 
 	if(~RESET & cfg[15] & ~ddr_pause) begin
 		cnt <= cnt + 1'b1;
@@ -305,13 +335,26 @@ wire   i2s_data = crossed ? USER_IN[5] : USER_IN[2];
 wire   i2s_bclk = crossed ? USER_IN[4] : USER_IN[6];
 assign midi_rx  = crossed ? USER_IN[6] : USER_IN[4];
 
+`ifdef MISTER_DE25
+// MISTER_DE25: module scope (Warning 16754)
+reg [15:0] i2s_buf = 0;
+reg  [4:0] i2s_cnt = 0;
+reg        i2s_clk = 0;
+reg        i2s_next = 0;
+`endif
 always @(posedge CLK_AUDIO) begin : i2s_proc
+`ifndef MISTER_DE25
 	reg [15:0] i2s_buf = 0;
 	reg  [4:0] i2s_cnt = 0;
+`endif
 	reg        clk_sr;
+`ifndef MISTER_DE25
 	reg        i2s_clk = 0;
+`endif
 	reg        old_clk, old_ws;
+`ifndef MISTER_DE25
 	reg        i2s_next = 0;
+`endif
 
 	// Debounce clock
 	clk_sr <= i2s_bclk;
