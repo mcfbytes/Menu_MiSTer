@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//============================================================================
+//  de25_top.sv -- the DE25-Nano board top (de25/README.md)
+//
+//  This program is free software; you can redistribute it and/or modify it
+//  under the terms of the GNU General Public License as published by the Free
+//  Software Foundation; either version 3 of the License, or (at your option)
+//  any later version.
+//
+//  This program is distributed in the hope that it will be useful, but WITHOUT
+//  ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+//  more details.
+//
+//  You should have received a copy of the GNU General Public License along
+//  with this program.  If not, see <https://www.gnu.org/licenses/>.
+//============================================================================
+
+`default_nettype none
+
+// CONTRACT. The project's top-level entity on the Agilex 5 DE25-Nano: the board's pins, Altera's HPS subsystem
+// (hps_subsys, generated from the baseline unchanged) with every port connected deliberately, the shell's clocks
+// and resets, and sys_top_de25 (the framework and the core).
+// - The EMIF and HPS I/O pins pass straight through under the baseline's own port names: the baseline's pin and
+//   I/O assignments (de25/baseline_hps.tcl) apply to them unchanged.
+// - The fabric is released in two stages (DESIGN.md 2.2). Stage 1, the SHELL (sys_top_de25's firewall, the
+//   hps2fpga answer-all, lw_gp's bridge side; the f2h/f2s keep registers here): clk_br, V16 through gate_br, enabled
+//   by ~ninit_done itself. Stage 2, the FABRIC (everything else: the LW window and blocks, the scan-out block,
+//   sys_top_de25's own logic, the shared sys/ modules, emu and its clocks): clk_fab, V16 through gate_fab, enabled
+//   by fab_clk_en & ~ninit_done. fab_clk_en is set by the first store to FABRIC_CTRL.RELEASE and cleared only by
+//   ninit_done, asynchronously. clk_fab is two nets of one clock: clk_lw (the window's bridge side) and clk50 (the
+//   core's CLK_50M, the reference of its pll, pll_pix and pll_audio). Before the release no stage-2 register sees a
+//   clock edge; the shell answers, every address outside its page reads 0xDEADBEEF, and the host measures V16
+//   (TICKS) first. The one
+//   exception (the video macro): pll_ddr runs from user mode, so the F2SDRAM port is clocked for the boot firmware's
+//   handshake; ddr_axi4 beside it is held in reset until the release, the shared text on a gated copy.
+// - No clock pin but V16 (CLOCK1_50), no PLL. V16 is 50 MHz by the board manual and 100 MHz by Altera's baseline;
+//   an image is built for one (DE25_REFCLK_MHZ: the PLLs' generation, de25.sdc's constraint, the manifest's
+//   refclk_hz), and the host refuses it on a board whose V16 (TICKS) differs.
+// - Resets: every reset here and in sys_top_de25 is one de25_rst_sync cell: ASSERTED ASYNCHRONOUSLY by its sources
+//   (so while its clock is stopped, whatever its flops woke as) and released synchronously on the third edge of
+//   its clock. rst_br is rst_shell, from ninit_done | h2f_reset; sys_top_de25 makes each stage-2 domain's from
+//   ninit_done | h2f_reset | ~RELEASE (the F2SDRAM port's without RELEASE). hps_subsys's four bridge resets take
+//   rst_br, the synchronised rst_shell, as Altera's baseline feeds them a synchronised reset, never the raw level.
+// - A warm reboot (h2f_reset, the fabric image kept) resets the shell and ALL of stage 2 with stage 2's clocks
+//   still running: RELEASE reads 0, and the core is HELD IN RESET until a host releases the fabric again.
+// - lwhps2fpga: the firewall in sys_top_de25. hps2fpga: axi4_answer_all, which answers every access. f2sdram: ddr_axi4
+//   on clk_ddr_f with the video macro, else idle on clk_br. fpga2hps: idle; its outputs feed a kept register, since a
+//   fpga2hps port whose outputs all reach nothing stops the fitter (errors 129015/24265, as a third-party port of
+//   this board recorded); the f2sdram port's outputs are kept the same way while its master is idle.
+// - f2h_irq0/1: sys_top_de25's 64 lines, the DE10's map. The warm-reset handshake (fpgahsreq/fpgahsack, hps_subsys's
+//   one handshake conduit) is looped combinationally, as the baseline does; the F2SDRAM flush is the HPS's own.
+// No register here depends on its power-up value: each is reset by rst_br or cleared by ninit_done.
+
+`ifndef DE25_FAB_I
+`ifdef DE25_TB_RS0
+`define DE25_FAB_I = 1'b0
+`else
+`define DE25_FAB_I
+`endif
+`endif
+`ifndef DE25_I
+`ifdef DE25_TB_XSTART
+`define DE25_I(v)
+`else
+`define DE25_I(v) = v
+`endif
+`endif
+
+module de25_top
+#(
+	parameter [20:0] INIT_HOLD = 21'd1999999   // sys_top_de25's: clk_br cycles of core reset after the release
+)
+(
+	// the board's 50 MHz clock input V16 (manual table 3-6); CLOCK0_50 (DJ35) and CLOCK2_50 (BF23) are not used
+	input  wire         CLOCK1_50,
+
+	input  wire   [1:0] KEY,
+	input  wire   [3:0] SW,
+	output wire   [7:0] LED,
+
+	// the ADV7513 (manual table 3-14), 3.3 V: sys_top_de25 drives them with the video macro, else they idle
+	output wire         HDMI_TX_CLK,
+	output wire  [23:0] HDMI_TX_D,
+	output wire         HDMI_TX_DE,
+	output wire         HDMI_TX_HS,
+	output wire         HDMI_TX_VS,
+	input  wire         HDMI_TX_INT,
+	inout  wire         HDMI_I2C_SCL,
+	inout  wire         HDMI_I2C_SDA,
+	output wire         HDMI_MCLK,
+	output wire         HDMI_SCLK,
+	output wire         HDMI_LRCLK,
+	output wire         HDMI_I2S,
+
+	// the HPS EMIF, under the baseline's names
+	input  wire         emif_hps_emif_ref_clk_0_clk,
+	output wire         emif_hps_emif_mem_0_mem_cs,
+	output wire   [5:0] emif_hps_emif_mem_0_mem_ca,
+	output wire         emif_hps_emif_mem_0_mem_ck_t,
+	output wire         emif_hps_emif_mem_0_mem_cke,
+	output wire         emif_hps_emif_mem_0_mem_ck_c,
+	inout  wire   [3:0] emif_hps_emif_mem_0_mem_dmi,
+	inout  wire  [31:0] emif_hps_emif_mem_0_mem_dq,
+	inout  wire   [3:0] emif_hps_emif_mem_0_mem_dqs_t,
+	inout  wire   [3:0] emif_hps_emif_mem_0_mem_dqs_c,
+	output wire         emif_hps_emif_mem_0_mem_reset_n,
+	input  wire         emif_hps_emif_oct_0_oct_rzqin,
+
+	// the HPS I/O, under the baseline's names
+	output wire         hps_sdmmc_CCLK,
+	inout  wire         hps_sdmmc_CMD,
+	inout  wire         hps_sdmmc_D0,
+	inout  wire         hps_sdmmc_D1,
+	inout  wire         hps_sdmmc_D2,
+	inout  wire         hps_sdmmc_D3,
+	output wire         hps_emac0_TX_CLK,
+	input  wire         hps_emac0_RX_CLK,
+	output wire         hps_emac0_TX_CTL,
+	input  wire         hps_emac0_RX_CTL,
+	output wire         hps_emac0_TXD0,
+	output wire         hps_emac0_TXD1,
+	input  wire         hps_emac0_RXD0,
+	input  wire         hps_emac0_RXD1,
+	output wire         hps_emac0_TXD2,
+	output wire         hps_emac0_TXD3,
+	input  wire         hps_emac0_RXD2,
+	input  wire         hps_emac0_RXD3,
+	inout  wire         hps_emac0_MDIO,
+	output wire         hps_emac0_MDC,
+	input  wire         hps_uart1_RX,
+	output wire         hps_uart1_TX,
+	inout  wire         hps_i2c1_SDA,
+	inout  wire         hps_i2c1_SCL,
+	inout  wire         hps_gpio1_io4,
+	inout  wire         hps_gpio1_io5,
+	inout  wire         hps_gpio1_io16,
+	inout  wire         hps_gpio1_io19,
+	input  wire         hps_usb0_CLK,
+	inout  wire         hps_usb0_DATA0,
+	inout  wire         hps_usb0_DATA1,
+	inout  wire         hps_usb0_DATA2,
+	inout  wire         hps_usb0_DATA3,
+	inout  wire         hps_usb0_DATA4,
+	inout  wire         hps_usb0_DATA5,
+	inout  wire         hps_usb0_DATA6,
+	inout  wire         hps_usb0_DATA7,
+	input  wire         hps_usb0_DIR,
+	input  wire         hps_usb0_NXT,
+	output wire         hps_usb0_STP,
+	input  wire         hps_osc_clk
+);
+
+/////////////////////////  Declarations  ////////////////////////////////
+
+wire        ninit_done;          // the reset-release IP: high until the whole fabric is in user mode
+wire        clk_br;              // stage 1: V16 through gate_br, from ~ninit_done; also pll_ddr's reference
+wire        clk_fab;             // stage 2: V16 through gate_fab, from fab_clk_en
+wire        clk_lw = clk_fab;    // the LW window's bridge side
+wire        clk50  = clk_fab;    // the core's CLK_50M; the core's pll's, pll_pix's and pll_audio's reference
+wire        fabric_release;      // sys_top_de25 (lw_gp): FABRIC_CTRL.RELEASE, a clk_br register
+reg         fab_clk_en `DE25_FAB_I;   // the stage-2 gate's enable: set by the first RELEASE, cleared by ninit_done
+wire        rst_br;              // rst_shell: clk_br, from ninit_done | h2f_reset (the shell, RELEASE included)
+wire        h2f_reset;           // hps_subsys: the HPS's fabric reset, active high, asynchronous
+wire        warm_reset_req;
+wire [63:0] f2h_irq;
+wire        clk_f2s, rst_f2s;    // sys_top_de25: the F2SDRAM port's clock and reset (clk_ddr_f with the video macro)
+
+// the lightweight HPS-to-FPGA bridge (to the firewall)
+wire [3:0]     h2f_lw_awid;
+wire [28:0]    h2f_lw_awaddr;
+wire [7:0]     h2f_lw_awlen;
+wire [2:0]     h2f_lw_awsize;
+wire [1:0]     h2f_lw_awburst;
+wire           h2f_lw_awlock;
+wire [3:0]     h2f_lw_awcache;
+wire [2:0]     h2f_lw_awprot;
+wire           h2f_lw_awvalid;
+wire           h2f_lw_awready;
+wire [31:0]    h2f_lw_wdata;
+wire [3:0]     h2f_lw_wstrb;
+wire           h2f_lw_wlast;
+wire           h2f_lw_wvalid;
+wire           h2f_lw_wready;
+wire [3:0]     h2f_lw_bid;
+wire [1:0]     h2f_lw_bresp;
+wire           h2f_lw_bvalid;
+wire           h2f_lw_bready;
+wire [3:0]     h2f_lw_arid;
+wire [28:0]    h2f_lw_araddr;
+wire [7:0]     h2f_lw_arlen;
+wire [2:0]     h2f_lw_arsize;
+wire [1:0]     h2f_lw_arburst;
+wire           h2f_lw_arlock;
+wire [3:0]     h2f_lw_arcache;
+wire [2:0]     h2f_lw_arprot;
+wire           h2f_lw_arvalid;
+wire           h2f_lw_arready;
+wire [3:0]     h2f_lw_rid;
+wire [31:0]    h2f_lw_rdata;
+wire [1:0]     h2f_lw_rresp;
+wire           h2f_lw_rlast;
+wire           h2f_lw_rvalid;
+wire           h2f_lw_rready;
+// the HPS-to-FPGA bridge (to axi4_answer_all)
+wire [3:0]     h2f_awid;
+wire [37:0]    h2f_awaddr;
+wire [7:0]     h2f_awlen;
+wire [2:0]     h2f_awsize;
+wire [1:0]     h2f_awburst;
+wire           h2f_awlock;
+wire [3:0]     h2f_awcache;
+wire [2:0]     h2f_awprot;
+wire           h2f_awvalid;
+wire           h2f_awready;
+wire [127:0]   h2f_wdata;
+wire [15:0]    h2f_wstrb;
+wire           h2f_wlast;
+wire           h2f_wvalid;
+wire           h2f_wready;
+wire [3:0]     h2f_bid;
+wire [1:0]     h2f_bresp;
+wire           h2f_bvalid;
+wire           h2f_bready;
+wire [3:0]     h2f_arid;
+wire [37:0]    h2f_araddr;
+wire [7:0]     h2f_arlen;
+wire [2:0]     h2f_arsize;
+wire [1:0]     h2f_arburst;
+wire           h2f_arlock;
+wire [3:0]     h2f_arcache;
+wire [2:0]     h2f_arprot;
+wire           h2f_arvalid;
+wire           h2f_arready;
+wire [3:0]     h2f_rid;
+wire [127:0]   h2f_rdata;
+wire [1:0]     h2f_rresp;
+wire           h2f_rlast;
+wire           h2f_rvalid;
+wire           h2f_rready;
+// the FPGA-to-SDRAM port (sys_top_de25's master, idle in this revision)
+wire [39:0]    f2s_araddr;
+wire [1:0]     f2s_arburst;
+wire [3:0]     f2s_arcache;
+wire [4:0]     f2s_arid;
+wire [7:0]     f2s_arlen;
+wire           f2s_arlock;
+wire [2:0]     f2s_arprot;
+wire [3:0]     f2s_arqos;
+wire           f2s_arready;
+wire [2:0]     f2s_arsize;
+wire           f2s_arvalid;
+wire [39:0]    f2s_awaddr;
+wire [1:0]     f2s_awburst;
+wire [3:0]     f2s_awcache;
+wire [4:0]     f2s_awid;
+wire [7:0]     f2s_awlen;
+wire           f2s_awlock;
+wire [2:0]     f2s_awprot;
+wire [3:0]     f2s_awqos;
+wire           f2s_awready;
+wire [2:0]     f2s_awsize;
+wire           f2s_awvalid;
+wire [4:0]     f2s_bid;
+wire           f2s_bready;
+wire [1:0]     f2s_bresp;
+wire           f2s_bvalid;
+wire [255:0]   f2s_rdata;
+wire [4:0]     f2s_rid;
+wire           f2s_rlast;
+wire           f2s_rready;
+wire [1:0]     f2s_rresp;
+wire           f2s_rvalid;
+wire [255:0]   f2s_wdata;
+wire           f2s_wlast;
+wire           f2s_wready;
+wire [31:0]    f2s_wstrb;
+wire           f2s_wvalid;
+wire [7:0]     f2s_aruser;
+wire [7:0]     f2s_awuser;
+wire [7:0]     f2s_wuser;
+wire [7:0]     f2s_buser;
+wire [3:0]     f2s_arregion;
+wire [7:0]     f2s_ruser;
+wire [3:0]     f2s_awregion;
+// the FPGA-to-HPS port's outputs (its master is tied idle)
+wire           f2h_awready;
+wire           f2h_wready;
+wire [4:0]     f2h_bid;
+wire [1:0]     f2h_bresp;
+wire           f2h_bvalid;
+wire           f2h_arready;
+wire [4:0]     f2h_rid;
+wire [255:0]   f2h_rdata;
+wire [1:0]     f2h_rresp;
+wire           f2h_rlast;
+wire           f2h_rvalid;
+wire [7:0]     f2h_buser;
+wire [7:0]     f2h_ruser;
+
+/////////////////////////  Clocks and resets  ////////////////////////////////
+
+user_rst_clkgate rst_release
+(
+	.ninit_done(ninit_done)
+);
+
+de25_clkgate gate_br
+(
+	.inclk(CLOCK1_50),
+	.ena(~ninit_done),
+	.outclk(clk_br)
+);
+
+de25_clkgate gate_fab
+(
+	.inclk(CLOCK1_50),
+	.ena(fab_clk_en & ~ninit_done),
+	.outclk(clk_fab)
+);
+
+// rst_shell: the shell restarts with a warm reboot of the HPS, RELEASE with it.
+de25_rst_sync br_rst(.clk(clk_br), .src(ninit_done | h2f_reset), .q(rst_br));
+
+// The stage-2 clocks open once: a warm reboot (h2f_reset, which clears RELEASE) resets stage 2 with its clocks
+// still running, so no master is frozen mid-burst. ninit_done clears the enable asynchronously and also gates it,
+// so the enable is 0 from configuration on, before clk_br's first edge, whatever fab_clk_en woke as.
+always @(posedge clk_br or posedge ninit_done) begin
+	if (ninit_done) fab_clk_en <= 1'b0;
+	else if (fabric_release) fab_clk_en <= 1'b1;
+end
+
+/////////////////////////  The HPS subsystem  ////////////////////////////////
+
+hps_subsys hps
+(
+	.emif_hps_emif_mem_0_mem_cs(emif_hps_emif_mem_0_mem_cs),
+	.emif_hps_emif_mem_0_mem_ca(emif_hps_emif_mem_0_mem_ca),
+	.emif_hps_emif_mem_0_mem_cke(emif_hps_emif_mem_0_mem_cke),
+	.emif_hps_emif_mem_0_mem_dq(emif_hps_emif_mem_0_mem_dq),
+	.emif_hps_emif_mem_0_mem_dqs_t(emif_hps_emif_mem_0_mem_dqs_t),
+	.emif_hps_emif_mem_0_mem_dqs_c(emif_hps_emif_mem_0_mem_dqs_c),
+	.emif_hps_emif_mem_0_mem_dmi(emif_hps_emif_mem_0_mem_dmi),
+	.emif_hps_emif_mem_ck_0_mem_ck_t(emif_hps_emif_mem_0_mem_ck_t),
+	.emif_hps_emif_mem_ck_0_mem_ck_c(emif_hps_emif_mem_0_mem_ck_c),
+	.emif_hps_emif_mem_reset_n_mem_reset_n(emif_hps_emif_mem_0_mem_reset_n),
+	.emif_hps_emif_oct_0_oct_rzqin(emif_hps_emif_oct_0_oct_rzqin),
+	.emif_hps_emif_ref_clk_0_clk(emif_hps_emif_ref_clk_0_clk),
+	.f2h_irq0_in_irq(f2h_irq[31:0]),
+	.f2h_irq1_in_irq(f2h_irq[63:32]),
+	.f2sdram_araddr(f2s_araddr),
+	.f2sdram_arburst(f2s_arburst),
+	.f2sdram_arcache(f2s_arcache),
+	.f2sdram_arid(f2s_arid),
+	.f2sdram_arlen(f2s_arlen),
+	.f2sdram_arlock(f2s_arlock),
+	.f2sdram_arprot(f2s_arprot),
+	.f2sdram_arqos(f2s_arqos),
+	.f2sdram_arready(f2s_arready),
+	.f2sdram_arsize(f2s_arsize),
+	.f2sdram_arvalid(f2s_arvalid),
+	.f2sdram_awaddr(f2s_awaddr),
+	.f2sdram_awburst(f2s_awburst),
+	.f2sdram_awcache(f2s_awcache),
+	.f2sdram_awid(f2s_awid),
+	.f2sdram_awlen(f2s_awlen),
+	.f2sdram_awlock(f2s_awlock),
+	.f2sdram_awprot(f2s_awprot),
+	.f2sdram_awqos(f2s_awqos),
+	.f2sdram_awready(f2s_awready),
+	.f2sdram_awsize(f2s_awsize),
+	.f2sdram_awvalid(f2s_awvalid),
+	.f2sdram_bid(f2s_bid),
+	.f2sdram_bready(f2s_bready),
+	.f2sdram_bresp(f2s_bresp),
+	.f2sdram_bvalid(f2s_bvalid),
+	.f2sdram_rdata(f2s_rdata),
+	.f2sdram_rid(f2s_rid),
+	.f2sdram_rlast(f2s_rlast),
+	.f2sdram_rready(f2s_rready),
+	.f2sdram_rresp(f2s_rresp),
+	.f2sdram_rvalid(f2s_rvalid),
+	.f2sdram_wdata(f2s_wdata),
+	.f2sdram_wlast(f2s_wlast),
+	.f2sdram_wready(f2s_wready),
+	.f2sdram_wstrb(f2s_wstrb),
+	.f2sdram_wvalid(f2s_wvalid),
+	.f2sdram_aruser(f2s_aruser),
+	.f2sdram_awuser(f2s_awuser),
+	.f2sdram_wuser(f2s_wuser),
+	.f2sdram_buser(f2s_buser),
+	.f2sdram_arregion(f2s_arregion),
+	.f2sdram_ruser(f2s_ruser),
+	.f2sdram_awregion(f2s_awregion),
+	.f2sdram_clk_clk(clk_f2s),
+	.f2sdram_rst_reset(rst_f2s),
+	.fpga2hps_awid('0),
+	.fpga2hps_awaddr('0),
+	.fpga2hps_awdomain('0),
+	.fpga2hps_awsnoop('0),
+	.fpga2hps_awlen('0),
+	.fpga2hps_awsize('0),
+	.fpga2hps_arsize('0),
+	.fpga2hps_awburst('0),
+	.fpga2hps_awlock('0),
+	.fpga2hps_awcache('0),
+	.fpga2hps_awprot('0),
+	.fpga2hps_awqos('0),
+	.fpga2hps_awvalid('0),
+	.fpga2hps_awready(f2h_awready),
+	.fpga2hps_wdata('0),
+	.fpga2hps_wstrb('0),
+	.fpga2hps_wlast('0),
+	.fpga2hps_wvalid('0),
+	.fpga2hps_wready(f2h_wready),
+	.fpga2hps_awstashnid('0),
+	.fpga2hps_awstashniden('0),
+	.fpga2hps_awstashlpid('0),
+	.fpga2hps_awstashlpiden('0),
+	.fpga2hps_awatop('0),
+	.fpga2hps_bid(f2h_bid),
+	.fpga2hps_bresp(f2h_bresp),
+	.fpga2hps_bvalid(f2h_bvalid),
+	.fpga2hps_bready(1'b1),
+	.fpga2hps_arid('0),
+	.fpga2hps_araddr('0),
+	.fpga2hps_ardomain('0),
+	.fpga2hps_arsnoop('0),
+	.fpga2hps_arlen('0),
+	.fpga2hps_arburst('0),
+	.fpga2hps_arlock('0),
+	.fpga2hps_arcache('0),
+	.fpga2hps_arprot('0),
+	.fpga2hps_arqos('0),
+	.fpga2hps_arvalid('0),
+	.fpga2hps_arready(f2h_arready),
+	.fpga2hps_rid(f2h_rid),
+	.fpga2hps_rdata(f2h_rdata),
+	.fpga2hps_rresp(f2h_rresp),
+	.fpga2hps_rlast(f2h_rlast),
+	.fpga2hps_rvalid(f2h_rvalid),
+	.fpga2hps_rready(1'b1),
+	.fpga2hps_aruser('0),
+	.fpga2hps_awuser('0),
+	.fpga2hps_arregion('0),
+	.fpga2hps_awregion('0),
+	.fpga2hps_wuser('0),
+	.fpga2hps_buser(f2h_buser),
+	.fpga2hps_ruser(f2h_ruser),
+	.fpga2hps_clk_clk(clk_br),
+	.fpga2hps_rst_reset(rst_br),
+	.h2f_reset_reset(h2f_reset),
+	.h2f_warm_reset_handshake_reset_req(warm_reset_req),
+	.h2f_warm_reset_handshake_reset_ack(warm_reset_req),
+	.hps2fpga_awid(h2f_awid),
+	.hps2fpga_awaddr(h2f_awaddr),
+	.hps2fpga_awlen(h2f_awlen),
+	.hps2fpga_awsize(h2f_awsize),
+	.hps2fpga_awburst(h2f_awburst),
+	.hps2fpga_awlock(h2f_awlock),
+	.hps2fpga_awcache(h2f_awcache),
+	.hps2fpga_awprot(h2f_awprot),
+	.hps2fpga_awvalid(h2f_awvalid),
+	.hps2fpga_awready(h2f_awready),
+	.hps2fpga_wdata(h2f_wdata),
+	.hps2fpga_wstrb(h2f_wstrb),
+	.hps2fpga_wlast(h2f_wlast),
+	.hps2fpga_wvalid(h2f_wvalid),
+	.hps2fpga_wready(h2f_wready),
+	.hps2fpga_bid(h2f_bid),
+	.hps2fpga_bresp(h2f_bresp),
+	.hps2fpga_bvalid(h2f_bvalid),
+	.hps2fpga_bready(h2f_bready),
+	.hps2fpga_arid(h2f_arid),
+	.hps2fpga_araddr(h2f_araddr),
+	.hps2fpga_arlen(h2f_arlen),
+	.hps2fpga_arsize(h2f_arsize),
+	.hps2fpga_arburst(h2f_arburst),
+	.hps2fpga_arlock(h2f_arlock),
+	.hps2fpga_arcache(h2f_arcache),
+	.hps2fpga_arprot(h2f_arprot),
+	.hps2fpga_arvalid(h2f_arvalid),
+	.hps2fpga_arready(h2f_arready),
+	.hps2fpga_rid(h2f_rid),
+	.hps2fpga_rdata(h2f_rdata),
+	.hps2fpga_rresp(h2f_rresp),
+	.hps2fpga_rlast(h2f_rlast),
+	.hps2fpga_rvalid(h2f_rvalid),
+	.hps2fpga_rready(h2f_rready),
+	.hps2fpga_clk_clk(clk_br),
+	.hps2fpga_rst_reset(rst_br),
+	.hps_io_hps_osc_clk(hps_osc_clk),
+	.hps_io_sdmmc_data0(hps_sdmmc_D0),
+	.hps_io_sdmmc_data1(hps_sdmmc_D1),
+	.hps_io_sdmmc_cclk(hps_sdmmc_CCLK),
+	.hps_io_sdmmc_data2(hps_sdmmc_D2),
+	.hps_io_sdmmc_data3(hps_sdmmc_D3),
+	.hps_io_sdmmc_cmd(hps_sdmmc_CMD),
+	.hps_io_usb0_clk(hps_usb0_CLK),
+	.hps_io_usb0_stp(hps_usb0_STP),
+	.hps_io_usb0_dir(hps_usb0_DIR),
+	.hps_io_usb0_data0(hps_usb0_DATA0),
+	.hps_io_usb0_data1(hps_usb0_DATA1),
+	.hps_io_usb0_nxt(hps_usb0_NXT),
+	.hps_io_usb0_data2(hps_usb0_DATA2),
+	.hps_io_usb0_data3(hps_usb0_DATA3),
+	.hps_io_usb0_data4(hps_usb0_DATA4),
+	.hps_io_usb0_data5(hps_usb0_DATA5),
+	.hps_io_usb0_data6(hps_usb0_DATA6),
+	.hps_io_usb0_data7(hps_usb0_DATA7),
+	.hps_io_emac0_tx_clk(hps_emac0_TX_CLK),
+	.hps_io_emac0_tx_ctl(hps_emac0_TX_CTL),
+	.hps_io_emac0_rx_clk(hps_emac0_RX_CLK),
+	.hps_io_emac0_rx_ctl(hps_emac0_RX_CTL),
+	.hps_io_emac0_txd0(hps_emac0_TXD0),
+	.hps_io_emac0_txd1(hps_emac0_TXD1),
+	.hps_io_emac0_rxd0(hps_emac0_RXD0),
+	.hps_io_emac0_rxd1(hps_emac0_RXD1),
+	.hps_io_emac0_txd2(hps_emac0_TXD2),
+	.hps_io_emac0_txd3(hps_emac0_TXD3),
+	.hps_io_emac0_rxd2(hps_emac0_RXD2),
+	.hps_io_emac0_rxd3(hps_emac0_RXD3),
+	.hps_io_mdio0_mdio(hps_emac0_MDIO),
+	.hps_io_mdio0_mdc(hps_emac0_MDC),
+	.hps_io_uart1_tx(hps_uart1_TX),
+	.hps_io_uart1_rx(hps_uart1_RX),
+	.hps_io_i2c1_sda(hps_i2c1_SDA),
+	.hps_io_i2c1_scl(hps_i2c1_SCL),
+	.hps_io_gpio28(hps_gpio1_io4),
+	.hps_io_gpio34(hps_gpio1_io5),
+	.hps_io_gpio40(hps_gpio1_io16),
+	.hps_io_gpio41(hps_gpio1_io19),
+	.lwhps2fpga_awid(h2f_lw_awid),
+	.lwhps2fpga_awaddr(h2f_lw_awaddr),
+	.lwhps2fpga_awlen(h2f_lw_awlen),
+	.lwhps2fpga_awsize(h2f_lw_awsize),
+	.lwhps2fpga_awburst(h2f_lw_awburst),
+	.lwhps2fpga_awlock(h2f_lw_awlock),
+	.lwhps2fpga_awcache(h2f_lw_awcache),
+	.lwhps2fpga_awprot(h2f_lw_awprot),
+	.lwhps2fpga_awvalid(h2f_lw_awvalid),
+	.lwhps2fpga_awready(h2f_lw_awready),
+	.lwhps2fpga_wdata(h2f_lw_wdata),
+	.lwhps2fpga_wstrb(h2f_lw_wstrb),
+	.lwhps2fpga_wlast(h2f_lw_wlast),
+	.lwhps2fpga_wvalid(h2f_lw_wvalid),
+	.lwhps2fpga_wready(h2f_lw_wready),
+	.lwhps2fpga_bid(h2f_lw_bid),
+	.lwhps2fpga_bresp(h2f_lw_bresp),
+	.lwhps2fpga_bvalid(h2f_lw_bvalid),
+	.lwhps2fpga_bready(h2f_lw_bready),
+	.lwhps2fpga_arid(h2f_lw_arid),
+	.lwhps2fpga_araddr(h2f_lw_araddr),
+	.lwhps2fpga_arlen(h2f_lw_arlen),
+	.lwhps2fpga_arsize(h2f_lw_arsize),
+	.lwhps2fpga_arburst(h2f_lw_arburst),
+	.lwhps2fpga_arlock(h2f_lw_arlock),
+	.lwhps2fpga_arcache(h2f_lw_arcache),
+	.lwhps2fpga_arprot(h2f_lw_arprot),
+	.lwhps2fpga_arvalid(h2f_lw_arvalid),
+	.lwhps2fpga_arready(h2f_lw_arready),
+	.lwhps2fpga_rid(h2f_lw_rid),
+	.lwhps2fpga_rdata(h2f_lw_rdata),
+	.lwhps2fpga_rresp(h2f_lw_rresp),
+	.lwhps2fpga_rlast(h2f_lw_rlast),
+	.lwhps2fpga_rvalid(h2f_lw_rvalid),
+	.lwhps2fpga_rready(h2f_lw_rready),
+	.lwhps2fpga_clk_clk(clk_br),
+	.lwhps2fpga_rst_reset(rst_br)
+);
+
+// The HPS-to-FPGA bridge: every access answered (reads 0xDEADBEEF, stores dropped).
+axi4_answer_all #(.DW(128), .AW(38), .IW(4)) h2f_answer
+(
+	.clk(clk_br),
+	.rst(rst_br),
+	.hps_rst_n(~h2f_reset),
+	.idle(),
+
+	.awid(h2f_awid),
+	.awaddr(h2f_awaddr),
+	.awlen(h2f_awlen),
+	.awsize(h2f_awsize),
+	.awburst(h2f_awburst),
+	.awlock(h2f_awlock),
+	.awcache(h2f_awcache),
+	.awprot(h2f_awprot),
+	.awvalid(h2f_awvalid),
+	.awready(h2f_awready),
+	.wdata(h2f_wdata),
+	.wstrb(h2f_wstrb),
+	.wlast(h2f_wlast),
+	.wvalid(h2f_wvalid),
+	.wready(h2f_wready),
+	.bid(h2f_bid),
+	.bresp(h2f_bresp),
+	.bvalid(h2f_bvalid),
+	.bready(h2f_bready),
+	.arid(h2f_arid),
+	.araddr(h2f_araddr),
+	.arlen(h2f_arlen),
+	.arsize(h2f_arsize),
+	.arburst(h2f_arburst),
+	.arlock(h2f_arlock),
+	.arcache(h2f_arcache),
+	.arprot(h2f_arprot),
+	.arvalid(h2f_arvalid),
+	.arready(h2f_arready),
+	.rid(h2f_rid),
+	.rdata(h2f_rdata),
+	.rresp(h2f_rresp),
+	.rlast(h2f_rlast),
+	.rvalid(h2f_rvalid),
+	.rready(h2f_rready)
+);
+
+// The idle ports' outputs, kept (see the contract): one register each, reset by its port's reset, read by nothing.
+// f2s_keep is on the F2SDRAM port's own clock (clk_ddr_f with the video macro, where it also keeps BUSER and RUSER).
+(* noprune *) reg f2h_keep `DE25_I(1'b0);
+(* noprune *) reg f2s_keep `DE25_I(1'b0);
+always @(posedge clk_br) begin
+	if (rst_br) f2h_keep <= 1'b0;
+	else f2h_keep <= ^f2h_awready ^ ^f2h_wready ^ ^f2h_bid ^ ^f2h_bresp ^ ^f2h_bvalid ^ ^f2h_arready ^ ^f2h_rid
+	               ^ ^f2h_rdata ^ ^f2h_rresp ^ ^f2h_rlast ^ ^f2h_rvalid ^ ^f2h_buser ^ ^f2h_ruser;
+end
+always @(posedge clk_f2s) begin
+	if (rst_f2s) f2s_keep <= 1'b0;
+	else f2s_keep <= ^f2s_awready ^ ^f2s_wready ^ ^f2s_bid ^ ^f2s_bresp ^ ^f2s_buser ^ ^f2s_bvalid ^ ^f2s_arready
+	               ^ ^f2s_rid ^ ^f2s_rdata ^ ^f2s_rresp ^ ^f2s_ruser ^ ^f2s_rlast ^ ^f2s_rvalid;
+end
+
+/////////////////////////  The framework and the core  ////////////////////////////////
+
+sys_top_de25 #(.INIT_HOLD(INIT_HOLD)) sys_top
+(
+	.clk_br(clk_br),
+	.rst_br(rst_br),
+	.fabric_release(fabric_release),
+	.ninit_done(ninit_done),
+	.clk_lw(clk_lw),
+	.clk50(clk50),
+	.hps_rst_n(~h2f_reset),
+	.pll_rst(~fab_clk_en | ninit_done),
+	.clk_f2s(clk_f2s),
+	.rst_f2s(rst_f2s),
+
+	.h2f_lw_awid(h2f_lw_awid),
+	.h2f_lw_awaddr(h2f_lw_awaddr),
+	.h2f_lw_awlen(h2f_lw_awlen),
+	.h2f_lw_awsize(h2f_lw_awsize),
+	.h2f_lw_awburst(h2f_lw_awburst),
+	.h2f_lw_awlock(h2f_lw_awlock),
+	.h2f_lw_awcache(h2f_lw_awcache),
+	.h2f_lw_awprot(h2f_lw_awprot),
+	.h2f_lw_awvalid(h2f_lw_awvalid),
+	.h2f_lw_awready(h2f_lw_awready),
+	.h2f_lw_wdata(h2f_lw_wdata),
+	.h2f_lw_wstrb(h2f_lw_wstrb),
+	.h2f_lw_wlast(h2f_lw_wlast),
+	.h2f_lw_wvalid(h2f_lw_wvalid),
+	.h2f_lw_wready(h2f_lw_wready),
+	.h2f_lw_bid(h2f_lw_bid),
+	.h2f_lw_bresp(h2f_lw_bresp),
+	.h2f_lw_bvalid(h2f_lw_bvalid),
+	.h2f_lw_bready(h2f_lw_bready),
+	.h2f_lw_arid(h2f_lw_arid),
+	.h2f_lw_araddr(h2f_lw_araddr),
+	.h2f_lw_arlen(h2f_lw_arlen),
+	.h2f_lw_arsize(h2f_lw_arsize),
+	.h2f_lw_arburst(h2f_lw_arburst),
+	.h2f_lw_arlock(h2f_lw_arlock),
+	.h2f_lw_arcache(h2f_lw_arcache),
+	.h2f_lw_arprot(h2f_lw_arprot),
+	.h2f_lw_arvalid(h2f_lw_arvalid),
+	.h2f_lw_arready(h2f_lw_arready),
+	.h2f_lw_rid(h2f_lw_rid),
+	.h2f_lw_rdata(h2f_lw_rdata),
+	.h2f_lw_rresp(h2f_lw_rresp),
+	.h2f_lw_rlast(h2f_lw_rlast),
+	.h2f_lw_rvalid(h2f_lw_rvalid),
+	.h2f_lw_rready(h2f_lw_rready),
+
+	.f2s_araddr(f2s_araddr),
+	.f2s_arburst(f2s_arburst),
+	.f2s_arcache(f2s_arcache),
+	.f2s_arid(f2s_arid),
+	.f2s_arlen(f2s_arlen),
+	.f2s_arlock(f2s_arlock),
+	.f2s_arprot(f2s_arprot),
+	.f2s_arqos(f2s_arqos),
+	.f2s_arready(f2s_arready),
+	.f2s_arsize(f2s_arsize),
+	.f2s_arvalid(f2s_arvalid),
+	.f2s_awaddr(f2s_awaddr),
+	.f2s_awburst(f2s_awburst),
+	.f2s_awcache(f2s_awcache),
+	.f2s_awid(f2s_awid),
+	.f2s_awlen(f2s_awlen),
+	.f2s_awlock(f2s_awlock),
+	.f2s_awprot(f2s_awprot),
+	.f2s_awqos(f2s_awqos),
+	.f2s_awready(f2s_awready),
+	.f2s_awsize(f2s_awsize),
+	.f2s_awvalid(f2s_awvalid),
+	.f2s_bid(f2s_bid),
+	.f2s_bready(f2s_bready),
+	.f2s_bresp(f2s_bresp),
+	.f2s_bvalid(f2s_bvalid),
+	.f2s_rdata(f2s_rdata),
+	.f2s_rid(f2s_rid),
+	.f2s_rlast(f2s_rlast),
+	.f2s_rready(f2s_rready),
+	.f2s_rresp(f2s_rresp),
+	.f2s_rvalid(f2s_rvalid),
+	.f2s_wdata(f2s_wdata),
+	.f2s_wlast(f2s_wlast),
+	.f2s_wready(f2s_wready),
+	.f2s_wstrb(f2s_wstrb),
+	.f2s_wvalid(f2s_wvalid),
+	.f2s_aruser(f2s_aruser),
+	.f2s_awuser(f2s_awuser),
+	.f2s_wuser(f2s_wuser),
+	.f2s_buser(f2s_buser),
+	.f2s_arregion(f2s_arregion),
+	.f2s_ruser(f2s_ruser),
+	.f2s_awregion(f2s_awregion),
+
+	.f2h_irq(f2h_irq),
+
+	.KEY(KEY),
+	.SW(SW),
+	.LED(LED),
+
+	.HDMI_TX_CLK(HDMI_TX_CLK),
+	.HDMI_TX_D(HDMI_TX_D),
+	.HDMI_TX_DE(HDMI_TX_DE),
+	.HDMI_TX_HS(HDMI_TX_HS),
+	.HDMI_TX_VS(HDMI_TX_VS),
+	.HDMI_TX_INT(HDMI_TX_INT),
+	.HDMI_I2C_SCL(HDMI_I2C_SCL),
+	.HDMI_I2C_SDA(HDMI_I2C_SDA),
+	.HDMI_MCLK(HDMI_MCLK),
+	.HDMI_SCLK(HDMI_SCLK),
+	.HDMI_LRCLK(HDMI_LRCLK),
+	.HDMI_I2S(HDMI_I2S)
+);
+
+endmodule
+
+`default_nettype wire
