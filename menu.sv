@@ -124,8 +124,11 @@ reg  [15:0] cfg = 0;
 reg   [4:0] state = 0;
 
 `ifdef MISTER_DE25
-// The DE25-Nano's SDRAM is on the board (128 MB, as MiSTer's 128 MB module): reported, not probed.
-assign {SDRAM_DQ, SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH, SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = 'Z;
+// The DE25-Nano's SDRAM is on the board (128 MB, as MiSTer's 128 MB module): reported, not probed. Its pins idle
+// with CKE low (both chips ignore commands; nCS2 is ~nCS, so one is always selected), NOP, DQ released.
+assign SDRAM_DQ = 'Z;
+assign {SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH} = 0;
+assign {SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = '1;
 always @(posedge clk_sys) cfg <= 16'h8007;
 `else
 always @(posedge clk_sys) begin
