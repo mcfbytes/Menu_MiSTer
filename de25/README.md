@@ -24,7 +24,7 @@ too (the directory then reads `0xDEADBEEF` and a store is answered and dropped);
 | `de25/de25.sdc`, `de25/de25_lw.sdc` | clocks and the shell's constraints; the crossings' bounds are `sys/lw_bridge.sdc`'s |
 | `de25/ip/make-ip.sh` | writes the shell's IP variants with `ip-deploy` (the clock gate, the four IOPLLs); the script is their source |
 | `sys/de25/de25_fb_scan.sv` | the scan-out block's words to `ascal`'s framebuffer nets at a frame boundary; STATUS's inputs |
-| `sys/de25/de25_hdmi_out.sv` | the ADV7513: its init table over I2C (re-walks, the host's `0xBA`, the readback), the pixel bus registers, the forwarded clock |
+| `sys/de25/de25_hdmi_out.sv` | the ADV7513: its init table over I2C (re-walks, the host's `0xBA`, the readback), the pixel bus registers, the forwarded clock; on the first walk after reset, the AMC6821 fan controller's auto temperature mode (same bus) |
 | `sys/de25/ddr_axi4.sv` | the one fabric master into HPS DDR: ram1, ram2, vbuf onto F2SDRAM (FB's) |
 | `tb/de25/ascal_ddr.sh` | the real `ascal` (GHDL's netlist) on `ddr_axi4`: throughput, latency, the picture against its truth |
 | `de25/tools/fetch-baseline.sh` | fetches Altera's baseline at the pinned commit, writes `de25/baseline_hps.tcl` |
