@@ -305,6 +305,10 @@ wire [13:0] scan_stride;
 wire  [27:0] vbuf_address;
 wire   [7:0] vbuf_burstcount;
 wire         vbuf_waitrequest, vbuf_readdatavalid, vbuf_read, vbuf_write;
+// the vbuf probe's words (bench; see de25_vbuf_probe)
+wire        vbp_clr;
+wire [31:0] vbp_max, vbp_min, vbp_avg;
+reg  [31:0] vbp_max_s, vbp_min_s, vbp_avg_s, vbp_max_lw, vbp_min_lw, vbp_avg_lw;
 wire [127:0] vbuf_readdata, vbuf_writedata;
 wire  [15:0] vbuf_byteenable;
 wire        ddr_rerr;
@@ -520,7 +524,8 @@ reg  [2:0] scaler_flt `DE25_I(3'd0);
 
 reg [11:0] vs_line `DE25_I(12'd0);
 
-reg        scaler_out `DE25_I(1'b0);
+// On from reset: the 1080p60 defaults above drive HDMI before any host (U-Boot shows its picture).
+reg        scaler_out `DE25_I(1'b1);
 reg        vrr_mode   `DE25_I(1'b0);
 
 reg [31:0] aflt_rate `DE25_I(32'd7056000);
@@ -597,7 +602,7 @@ always@(posedge clk_sys) begin
 		vs_d2 <= 0;
 		cfg <= 0;
 		cfg_set <= 0;
-		scaler_out <= 0;
+		scaler_out <= 1;
 		{HDMI_PR,vrr_mode} <= 0;
 		WIDTH <= 1920; HFP <= 88; HS <= 48; HBP <= 148;
 		HEIGHT <= 1080; VFP <= 4; VS <= 5; VBP <= 36;
@@ -995,7 +1000,30 @@ de25_fb_regs fb_regs
 	.hdmi_rewalk(hdmi_rewalk),
 	.hdmi_no_int(hdmi_no_int),
 	.hdmi_no_poll(hdmi_no_poll),
-	.st_hdmi(hdmi_st)
+	.st_hdmi(hdmi_st),
+	.st_dbg0(vbp_max_lw),
+	.st_dbg1(vbp_min_lw),
+	.st_dbg2(vbp_avg_lw),
+	.dbg_clr(vbp_clr)
+);
+
+// Bench probe of the scaler's read timing (clk_ddr_f), read on clk_lw through two registers: words 11-13.
+always @(posedge clk_lw) begin
+	{vbp_max_s, vbp_min_s, vbp_avg_s} <= {vbp_max, vbp_min, vbp_avg};
+	{vbp_max_lw, vbp_min_lw, vbp_avg_lw} <= {vbp_max_s, vbp_min_s, vbp_avg_s};
+end
+de25_vbuf_probe vbuf_probe
+(
+	.clk(clk_ddr_f),
+	.rst(rst_ddr),
+	.read(vbuf_read),
+	.waitrequest(vbuf_waitrequest),
+	.burstcount(vbuf_burstcount),
+	.readdatavalid(vbuf_readdatavalid),
+	.clr_tgl(vbp_clr),
+	.w_max(vbp_max),
+	.w_min(vbp_min),
+	.w_avg(vbp_avg)
 );
 `else
 localparam [31:0] DE25_CAPS = 32'd1 << `DE25_CAP_PAIR;
