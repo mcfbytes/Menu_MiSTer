@@ -40,17 +40,21 @@
 // - Resets: every reset here and in sys_top_de25 is one de25_rst_sync cell: ASSERTED ASYNCHRONOUSLY by its sources
 //   (so while its clock is stopped, whatever its flops woke as) and released synchronously on the third edge of
 //   its clock. rst_br is rst_shell, from ninit_done | h2f_reset; sys_top_de25 makes each stage-2 domain's from
-//   ninit_done | h2f_reset | ~RELEASE (the F2SDRAM port's without RELEASE). hps_subsys's four bridge resets take
-//   rst_br, the synchronised rst_shell, as Altera's baseline feeds them a synchronised reset, never the raw level.
+//   ninit_done | h2f_reset | ~RELEASE, and the F2SDRAM port's (rst_f2s) without RELEASE. hps_subsys's bridge resets
+//   are synchronised, never the raw level, as Altera's baseline feeds them: lwhps2fpga and hps2fpga take rst_br,
+//   f2sdram rst_f2s, and fpga2hps rst_f2s with MISTER_OCRAM (held after it while the mailbox master's VALIDs are
+//   up: f2h_hold, its one register outside a cell), else rst_br.
 // - A warm reboot (h2f_reset, the fabric image kept) resets the shell and ALL of stage 2 with stage 2's clocks
 //   still running: RELEASE reads 0, and the core is HELD IN RESET until a host releases the fabric again.
 // - lwhps2fpga: the firewall in sys_top_de25. hps2fpga: axi4_answer_all, which answers every access. f2sdram: ddr_axi4
-//   on clk_ddr_f with the video macro, else idle on clk_br. fpga2hps: idle; its outputs feed a kept register, since a
-//   fpga2hps port whose outputs all reach nothing stops the fitter (errors 129015/24265, as a third-party port of
-//   this board recorded); the f2sdram port's outputs are kept the same way while its master is idle.
+//   on clk_ddr_f with the video macro, else idle on clk_br. fpga2hps: with MISTER_OCRAM the OCRAM mailbox's master
+//   (sys_top_de25's ocram_* bundle through de25_f2h_ocram) on clk_ddr_f and rst_f2s; else idle on clk_br, its
+//   outputs feeding a kept register, since a fpga2hps port whose outputs all reach nothing stops the fitter (errors
+//   129015/24265, as a third-party port of this board recorded); the f2sdram port's outputs are kept the same way
+//   while its master is idle.
 // - f2h_irq0/1: sys_top_de25's 64 lines, the DE10's map. The warm-reset handshake (fpgahsreq/fpgahsack, hps_subsys's
 //   one handshake conduit) is looped combinationally, as the baseline does; the F2SDRAM flush is the HPS's own.
-// No register here depends on its power-up value: each is reset by rst_br or cleared by ninit_done.
+// No register here depends on its power-up value: each is reset by rst_br or rst_f2s, or cleared by ninit_done.
 
 `ifndef DE25_FAB_I
 `ifdef DE25_TB_RS0
@@ -65,6 +69,24 @@
 `else
 `define DE25_I(v) = v
 `endif
+`endif
+
+// The fabric-side LPDDR4 (bank B). MISTER_DE25_DDRAM2: the core's DDRAM2 port is on it (and the core is held in
+// reset until it serves). MISTER_DE25_DDRAM2_CPU: the HPS-to-FPGA bridge window is it. Either one builds it.
+// MISTER_DE25_DDRAM2_FB (with DDRAM2): the core's FB_BASE is a DDRAM2 address. The bench probe brings its own.
+`ifdef MISTER_DE25_DDRAM2
+`define DE25_LP4B
+`endif
+`ifdef MISTER_DE25_DDRAM2_CPU
+`define DE25_LP4B
+`define DE25_LP4B_H2F
+`endif
+`ifdef DE25_LP4B
+`define DE25_LP4B_PINS
+`endif
+`ifdef MISTER_DE25_LP4B_PROBE
+`define DE25_LP4B_PINS
+`define DE25_LP4B_H2F
 `endif
 
 module de25_top
@@ -163,6 +185,22 @@ module de25_top
 	input  wire         hps_usb0_NXT,
 	output wire         hps_usb0_STP,
 	input  wire         hps_osc_clk
+`ifdef DE25_LP4B_PINS
+	// the fabric-side LPDDR4 (bank B, I/O bank 2A): de25_lp4b's, or the bench's de25_lp4b_probe's
+	,
+	input  wire         LPDDR4B_REFCLK_p,
+	output wire         LPDDR4B_CS_n,
+	output wire   [5:0] LPDDR4B_CA,
+	output wire         LPDDR4B_CK,
+	output wire         LPDDR4B_CK_n,
+	output wire         LPDDR4B_CKE,
+	inout  wire   [3:0] LPDDR4B_DM,
+	inout  wire  [31:0] LPDDR4B_DQ,
+	inout  wire   [3:0] LPDDR4B_DQS,
+	inout  wire   [3:0] LPDDR4B_DQS_n,
+	output wire         LPDDR4B_RESET_n,
+	input  wire         LPDDR4B_RZQ
+`endif
 );
 
 /////////////////////////  Declarations  ////////////////////////////////
@@ -297,7 +335,49 @@ wire [7:0]     f2s_buser;
 wire [3:0]     f2s_arregion;
 wire [7:0]     f2s_ruser;
 wire [3:0]     f2s_awregion;
-// the FPGA-to-HPS port's outputs (its master is tied idle)
+// the FPGA-to-HPS port: the OCRAM mailbox's master through de25_f2h_ocram (MISTER_OCRAM), else tied idle. Its clock
+// and reset are the F2SDRAM port's with MISTER_OCRAM (clk_ddr_f, which that tier needs: sys_top_de25's guard), else
+// the shell's.
+`ifdef MISTER_OCRAM
+wire           clk_f2h = clk_f2s;
+wire           rst_f2h;            // rst_f2s, held until the master's VALIDs are low (f2h_hold below)
+// sys_top_de25's ocram_* bundle (AXI3, 32-bit data)
+wire  [7:0]    ocram_awid, ocram_wid, ocram_arid;
+wire [31:0]    ocram_awaddr, ocram_wdata, ocram_araddr, ocram_rdata;
+wire  [3:0]    ocram_awlen, ocram_awcache, ocram_wstrb, ocram_arlen, ocram_arcache;
+wire  [2:0]    ocram_awsize, ocram_awprot, ocram_arsize, ocram_arprot;
+wire  [1:0]    ocram_awburst, ocram_awlock, ocram_bresp, ocram_arburst, ocram_arlock, ocram_rresp;
+wire  [4:0]    ocram_awuser, ocram_aruser;
+wire           ocram_awvalid, ocram_awready, ocram_wlast, ocram_wvalid, ocram_wready;
+wire           ocram_bvalid, ocram_bready, ocram_arvalid, ocram_arready, ocram_rvalid, ocram_rready;
+// the port's inputs, from de25_f2h_ocram
+wire [4:0]     f2h_awid, f2h_arid;
+wire [37:0]    f2h_awaddr, f2h_araddr;
+wire [1:0]     f2h_awdomain, f2h_ardomain, f2h_awburst, f2h_arburst;
+wire [3:0]     f2h_awsnoop, f2h_arsnoop, f2h_awcache, f2h_arcache, f2h_awqos, f2h_arqos, f2h_awregion, f2h_arregion;
+wire [7:0]     f2h_awlen, f2h_arlen, f2h_awuser, f2h_aruser, f2h_wuser;
+wire [2:0]     f2h_awsize, f2h_arsize, f2h_awprot, f2h_arprot;
+wire           f2h_awlock, f2h_arlock, f2h_awvalid, f2h_arvalid, f2h_wlast, f2h_wvalid, f2h_bready, f2h_rready;
+wire [10:0]    f2h_awstashnid;
+wire           f2h_awstashniden, f2h_awstashlpiden;
+wire [4:0]     f2h_awstashlpid;
+wire [5:0]     f2h_awatop;
+wire [255:0]   f2h_wdata;
+wire [31:0]    f2h_wstrb;
+// The port's reset outlasts rst_f2s until the master's AW, W and AR VALIDs are all low. At a warm reboot the
+// master keeps a transaction it started up through its own reset and drops it only as that reset ends, a few
+// cycles after rst_f2s's: a port out of reset in those cycles would take it.
+reg            f2h_hold;
+always @(posedge clk_f2s or posedge rst_f2s) begin
+	if (rst_f2s) f2h_hold <= 1'b1;
+	else if (~(ocram_awvalid | ocram_wvalid | ocram_arvalid)) f2h_hold <= 1'b0;
+end
+assign rst_f2h = f2h_hold;
+`else
+wire           clk_f2h = clk_br;
+wire           rst_f2h = rst_br;
+`endif
+// the port's outputs
 wire           f2h_awready;
 wire           f2h_wready;
 wire [4:0]     f2h_bid;
@@ -408,6 +488,61 @@ hps_subsys hps
 	.f2sdram_awregion(f2s_awregion),
 	.f2sdram_clk_clk(clk_f2s),
 	.f2sdram_rst_reset(rst_f2s),
+`ifdef MISTER_OCRAM
+	.fpga2hps_awid(f2h_awid),
+	.fpga2hps_awaddr(f2h_awaddr),
+	.fpga2hps_awdomain(f2h_awdomain),
+	.fpga2hps_awsnoop(f2h_awsnoop),
+	.fpga2hps_awlen(f2h_awlen),
+	.fpga2hps_awsize(f2h_awsize),
+	.fpga2hps_arsize(f2h_arsize),
+	.fpga2hps_awburst(f2h_awburst),
+	.fpga2hps_awlock(f2h_awlock),
+	.fpga2hps_awcache(f2h_awcache),
+	.fpga2hps_awprot(f2h_awprot),
+	.fpga2hps_awqos(f2h_awqos),
+	.fpga2hps_awvalid(f2h_awvalid),
+	.fpga2hps_awready(f2h_awready),
+	.fpga2hps_wdata(f2h_wdata),
+	.fpga2hps_wstrb(f2h_wstrb),
+	.fpga2hps_wlast(f2h_wlast),
+	.fpga2hps_wvalid(f2h_wvalid),
+	.fpga2hps_wready(f2h_wready),
+	.fpga2hps_awstashnid(f2h_awstashnid),
+	.fpga2hps_awstashniden(f2h_awstashniden),
+	.fpga2hps_awstashlpid(f2h_awstashlpid),
+	.fpga2hps_awstashlpiden(f2h_awstashlpiden),
+	.fpga2hps_awatop(f2h_awatop),
+	.fpga2hps_bid(f2h_bid),
+	.fpga2hps_bresp(f2h_bresp),
+	.fpga2hps_bvalid(f2h_bvalid),
+	.fpga2hps_bready(f2h_bready),
+	.fpga2hps_arid(f2h_arid),
+	.fpga2hps_araddr(f2h_araddr),
+	.fpga2hps_ardomain(f2h_ardomain),
+	.fpga2hps_arsnoop(f2h_arsnoop),
+	.fpga2hps_arlen(f2h_arlen),
+	.fpga2hps_arburst(f2h_arburst),
+	.fpga2hps_arlock(f2h_arlock),
+	.fpga2hps_arcache(f2h_arcache),
+	.fpga2hps_arprot(f2h_arprot),
+	.fpga2hps_arqos(f2h_arqos),
+	.fpga2hps_arvalid(f2h_arvalid),
+	.fpga2hps_arready(f2h_arready),
+	.fpga2hps_rid(f2h_rid),
+	.fpga2hps_rdata(f2h_rdata),
+	.fpga2hps_rresp(f2h_rresp),
+	.fpga2hps_rlast(f2h_rlast),
+	.fpga2hps_rvalid(f2h_rvalid),
+	.fpga2hps_rready(f2h_rready),
+	.fpga2hps_aruser(f2h_aruser),
+	.fpga2hps_awuser(f2h_awuser),
+	.fpga2hps_arregion(f2h_arregion),
+	.fpga2hps_awregion(f2h_awregion),
+	.fpga2hps_wuser(f2h_wuser),
+	.fpga2hps_buser(f2h_buser),
+	.fpga2hps_ruser(f2h_ruser),
+`else
 	.fpga2hps_awid('0),
 	.fpga2hps_awaddr('0),
 	.fpga2hps_awdomain('0),
@@ -461,8 +596,9 @@ hps_subsys hps
 	.fpga2hps_wuser('0),
 	.fpga2hps_buser(f2h_buser),
 	.fpga2hps_ruser(f2h_ruser),
-	.fpga2hps_clk_clk(clk_br),
-	.fpga2hps_rst_reset(rst_br),
+`endif
+	.fpga2hps_clk_clk(clk_f2h),
+	.fpga2hps_rst_reset(rst_f2h),
 	.h2f_reset_reset(h2f_reset),
 	.h2f_warm_reset_handshake_reset_req(warm_reset_req),
 	.h2f_warm_reset_handshake_reset_ack(warm_reset_req),
@@ -584,6 +720,33 @@ hps_subsys hps
 );
 
 // The HPS-to-FPGA bridge: every access answered (reads 0xDEADBEEF, stores dropped).
+`ifdef DE25_LP4B_H2F
+// The bridge as a master of the fabric-side LPDDR4 (de25_lp4b's ddr_axi4): it answers all itself while h2f_ram_en is 0.
+wire        h2f_ram_en, h2f_ram_nr_ev;
+wire [26:0] h2f_ram_address;
+wire  [7:0] h2f_ram_burstcount;
+wire        h2f_ram_waitrequest, h2f_ram_readdatavalid, h2f_ram_read, h2f_ram_write;
+wire [63:0] h2f_ram_readdata, h2f_ram_writedata;
+wire  [7:0] h2f_ram_byteenable;
+de25_h2f_ram #(.AW(38), .IW(4)) h2f_ram
+(
+	.clk(clk_br),
+	.rst(rst_br),
+	.en(h2f_ram_en),
+	.nr_ev(h2f_ram_nr_ev),
+	.dead(),
+	.awid(h2f_awid), .awaddr(h2f_awaddr), .awlen(h2f_awlen), .awsize(h2f_awsize), .awburst(h2f_awburst),
+	.awvalid(h2f_awvalid), .awready(h2f_awready),
+	.wdata(h2f_wdata), .wstrb(h2f_wstrb), .wlast(h2f_wlast), .wvalid(h2f_wvalid), .wready(h2f_wready),
+	.bid(h2f_bid), .bresp(h2f_bresp), .bvalid(h2f_bvalid), .bready(h2f_bready),
+	.arid(h2f_arid), .araddr(h2f_araddr), .arlen(h2f_arlen), .arsize(h2f_arsize), .arburst(h2f_arburst),
+	.arvalid(h2f_arvalid), .arready(h2f_arready),
+	.rid(h2f_rid), .rdata(h2f_rdata), .rresp(h2f_rresp), .rlast(h2f_rlast), .rvalid(h2f_rvalid), .rready(h2f_rready),
+	.ram_address(h2f_ram_address), .ram_burstcount(h2f_ram_burstcount), .ram_waitrequest(h2f_ram_waitrequest),
+	.ram_readdata(h2f_ram_readdata), .ram_readdatavalid(h2f_ram_readdatavalid), .ram_read(h2f_ram_read),
+	.ram_writedata(h2f_ram_writedata), .ram_byteenable(h2f_ram_byteenable), .ram_write(h2f_ram_write)
+);
+`else
 axi4_answer_all #(.DW(128), .AW(38), .IW(4)) h2f_answer
 (
 	.clk(clk_br),
@@ -627,15 +790,54 @@ axi4_answer_all #(.DW(128), .AW(38), .IW(4)) h2f_answer
 	.rvalid(h2f_rvalid),
 	.rready(h2f_rready)
 );
+`endif
+
+`ifdef MISTER_OCRAM
+// The fpga2hps port's master: sys_top_de25's OCRAM mailbox bus, widened (sys/de25/de25_f2h_ocram.sv).
+de25_f2h_ocram f2h_ocram
+(
+	.awid(ocram_awid), .awaddr(ocram_awaddr), .awlen(ocram_awlen), .awsize(ocram_awsize), .awburst(ocram_awburst),
+	.awlock(ocram_awlock), .awcache(ocram_awcache), .awprot(ocram_awprot), .awuser(ocram_awuser),
+	.awvalid(ocram_awvalid), .awready(ocram_awready),
+	.wid(ocram_wid), .wdata(ocram_wdata), .wstrb(ocram_wstrb), .wlast(ocram_wlast), .wvalid(ocram_wvalid),
+	.wready(ocram_wready),
+	.bresp(ocram_bresp), .bvalid(ocram_bvalid), .bready(ocram_bready),
+	.arid(ocram_arid), .araddr(ocram_araddr), .arlen(ocram_arlen), .arsize(ocram_arsize), .arburst(ocram_arburst),
+	.arlock(ocram_arlock), .arcache(ocram_arcache), .arprot(ocram_arprot), .aruser(ocram_aruser),
+	.arvalid(ocram_arvalid), .arready(ocram_arready),
+	.rdata(ocram_rdata), .rresp(ocram_rresp), .rvalid(ocram_rvalid), .rready(ocram_rready),
+
+	.f2h_awid(f2h_awid), .f2h_awaddr(f2h_awaddr), .f2h_awdomain(f2h_awdomain), .f2h_awsnoop(f2h_awsnoop),
+	.f2h_awlen(f2h_awlen), .f2h_awsize(f2h_awsize), .f2h_awburst(f2h_awburst), .f2h_awlock(f2h_awlock),
+	.f2h_awcache(f2h_awcache), .f2h_awprot(f2h_awprot), .f2h_awqos(f2h_awqos), .f2h_awregion(f2h_awregion),
+	.f2h_awuser(f2h_awuser), .f2h_awstashnid(f2h_awstashnid), .f2h_awstashniden(f2h_awstashniden),
+	.f2h_awstashlpid(f2h_awstashlpid), .f2h_awstashlpiden(f2h_awstashlpiden), .f2h_awatop(f2h_awatop),
+	.f2h_awvalid(f2h_awvalid), .f2h_awready(f2h_awready),
+	.f2h_wdata(f2h_wdata), .f2h_wstrb(f2h_wstrb), .f2h_wuser(f2h_wuser), .f2h_wlast(f2h_wlast),
+	.f2h_wvalid(f2h_wvalid), .f2h_wready(f2h_wready),
+	.f2h_bresp(f2h_bresp), .f2h_bvalid(f2h_bvalid), .f2h_bready(f2h_bready),
+	.f2h_arid(f2h_arid), .f2h_araddr(f2h_araddr), .f2h_ardomain(f2h_ardomain), .f2h_arsnoop(f2h_arsnoop),
+	.f2h_arlen(f2h_arlen), .f2h_arsize(f2h_arsize), .f2h_arburst(f2h_arburst), .f2h_arlock(f2h_arlock),
+	.f2h_arcache(f2h_arcache), .f2h_arprot(f2h_arprot), .f2h_arqos(f2h_arqos), .f2h_arregion(f2h_arregion),
+	.f2h_aruser(f2h_aruser), .f2h_arvalid(f2h_arvalid), .f2h_arready(f2h_arready),
+	.f2h_rdata(f2h_rdata), .f2h_rresp(f2h_rresp), .f2h_rvalid(f2h_rvalid), .f2h_rready(f2h_rready)
+);
+`endif
 
 // The idle ports' outputs, kept (see the contract): one register each, reset by its port's reset, read by nothing.
-// f2s_keep is on the F2SDRAM port's own clock (clk_ddr_f with the video macro, where it also keeps BUSER and RUSER).
+// f2s_keep is on the F2SDRAM port's own clock (clk_ddr_f with the video macro, where it also keeps BUSER and RUSER);
+// f2h_keep on the fpga2hps port's (clk_f2h), all its outputs while idle, those de25_f2h_ocram does not read with
+// MISTER_OCRAM.
 (* noprune *) reg f2h_keep `DE25_I(1'b0);
 (* noprune *) reg f2s_keep `DE25_I(1'b0);
-always @(posedge clk_br) begin
-	if (rst_br) f2h_keep <= 1'b0;
+always @(posedge clk_f2h) begin
+	if (rst_f2h) f2h_keep <= 1'b0;
+`ifdef MISTER_OCRAM
+	else f2h_keep <= ^f2h_bid ^ ^f2h_rid ^ ^f2h_rlast ^ ^f2h_buser ^ ^f2h_ruser;
+`else
 	else f2h_keep <= ^f2h_awready ^ ^f2h_wready ^ ^f2h_bid ^ ^f2h_bresp ^ ^f2h_bvalid ^ ^f2h_arready ^ ^f2h_rid
 	               ^ ^f2h_rdata ^ ^f2h_rresp ^ ^f2h_rlast ^ ^f2h_rvalid ^ ^f2h_buser ^ ^f2h_ruser;
+`endif
 end
 always @(posedge clk_f2s) begin
 	if (rst_f2s) f2s_keep <= 1'b0;
@@ -739,6 +941,43 @@ sys_top_de25 #(.INIT_HOLD(INIT_HOLD)) sys_top
 	.f2s_ruser(f2s_ruser),
 	.f2s_awregion(f2s_awregion),
 
+`ifdef MISTER_OCRAM
+	.ocram_awid(ocram_awid),
+	.ocram_awaddr(ocram_awaddr),
+	.ocram_awlen(ocram_awlen),
+	.ocram_awsize(ocram_awsize),
+	.ocram_awburst(ocram_awburst),
+	.ocram_awlock(ocram_awlock),
+	.ocram_awcache(ocram_awcache),
+	.ocram_awprot(ocram_awprot),
+	.ocram_awuser(ocram_awuser),
+	.ocram_awvalid(ocram_awvalid),
+	.ocram_awready(ocram_awready),
+	.ocram_wid(ocram_wid),
+	.ocram_wdata(ocram_wdata),
+	.ocram_wstrb(ocram_wstrb),
+	.ocram_wlast(ocram_wlast),
+	.ocram_wvalid(ocram_wvalid),
+	.ocram_wready(ocram_wready),
+	.ocram_bresp(ocram_bresp),
+	.ocram_bvalid(ocram_bvalid),
+	.ocram_bready(ocram_bready),
+	.ocram_arid(ocram_arid),
+	.ocram_araddr(ocram_araddr),
+	.ocram_arlen(ocram_arlen),
+	.ocram_arsize(ocram_arsize),
+	.ocram_arburst(ocram_arburst),
+	.ocram_arlock(ocram_arlock),
+	.ocram_arcache(ocram_arcache),
+	.ocram_arprot(ocram_arprot),
+	.ocram_aruser(ocram_aruser),
+	.ocram_arvalid(ocram_arvalid),
+	.ocram_arready(ocram_arready),
+	.ocram_rdata(ocram_rdata),
+	.ocram_rresp(ocram_rresp),
+	.ocram_rvalid(ocram_rvalid),
+	.ocram_rready(ocram_rready),
+`endif
 	.f2h_irq(f2h_irq),
 
 	.KEY(KEY),
@@ -770,8 +1009,49 @@ sys_top_de25 #(.INIT_HOLD(INIT_HOLD)) sys_top
 	.HDMI_SCLK(HDMI_SCLK),
 	.HDMI_LRCLK(HDMI_LRCLK),
 	.HDMI_I2S(HDMI_I2S)
+`ifdef MISTER_DE25_DDRAM2_CPU
+	,
+	.h2f_ram_nr_ev(h2f_ram_nr_ev)
+`endif
+`ifdef DE25_LP4B_PINS
+	,
+	.LPDDR4B_REFCLK_p(LPDDR4B_REFCLK_p),
+	.LPDDR4B_CS_n(LPDDR4B_CS_n),
+	.LPDDR4B_CA(LPDDR4B_CA),
+	.LPDDR4B_CK(LPDDR4B_CK),
+	.LPDDR4B_CK_n(LPDDR4B_CK_n),
+	.LPDDR4B_CKE(LPDDR4B_CKE),
+	.LPDDR4B_DM(LPDDR4B_DM),
+	.LPDDR4B_DQ(LPDDR4B_DQ),
+	.LPDDR4B_DQS(LPDDR4B_DQS),
+	.LPDDR4B_DQS_n(LPDDR4B_DQS_n),
+	.LPDDR4B_RESET_n(LPDDR4B_RESET_n),
+	.LPDDR4B_RZQ(LPDDR4B_RZQ)
+`endif
+`ifdef DE25_LP4B_H2F
+	,
+	.h2f_ram_en(h2f_ram_en),
+	.h2f_ram_address(h2f_ram_address),
+	.h2f_ram_burstcount(h2f_ram_burstcount),
+	.h2f_ram_waitrequest(h2f_ram_waitrequest),
+	.h2f_ram_readdata(h2f_ram_readdata),
+	.h2f_ram_readdatavalid(h2f_ram_readdatavalid),
+	.h2f_ram_read(h2f_ram_read),
+	.h2f_ram_writedata(h2f_ram_writedata),
+	.h2f_ram_byteenable(h2f_ram_byteenable),
+	.h2f_ram_write(h2f_ram_write)
+`endif
 );
 
 endmodule
+`ifdef DE25_LP4B
+`undef DE25_LP4B
+`endif
+`ifdef DE25_LP4B_PINS
+`undef DE25_LP4B_PINS
+`endif
+`ifdef DE25_LP4B_H2F
+`undef DE25_LP4B_H2F
+`endif
 
 `default_nettype wire

@@ -80,11 +80,7 @@ module de25_fb_regs
 	output reg         hdmi_rewalk,  // one cycle: a store of 1 to HDMI_CTL bit 16
 	output wire        hdmi_no_int,  // HDMI_CTL bit 17
 	output wire        hdmi_no_poll, // HDMI_CTL bit 18
-	input  wire [31:0] st_hdmi,      // HDMI_ST
-	input  wire [31:0] st_dbg0,      // words 11-13: the vbuf probe (bench); a store to word 11 toggles dbg_clr
-	input  wire [31:0] st_dbg1,
-	input  wire [31:0] st_dbg2,
-	output reg         dbg_clr = 1'b0
+	input  wire [31:0] st_hdmi       // HDMI_ST
 );
 
 localparam [31:0] MAGIC   = 32'hDE25FB5A;
@@ -140,7 +136,6 @@ always @(posedge clk) begin
 				if (be[0]) hba_q <= wdata[7:0];
 				if (be[2]) hmode_q <= wdata[18:17];
 			end
-			4'd11: dbg_clr <= ~dbg_clr;
 			default: ;
 		endcase
 		// write 1 to clear, and an event in the same cycle wins
@@ -162,9 +157,6 @@ always @(*) begin
 		4'd8: rdata = {13'd0, hmode_q, 9'd0, hba_q};
 		4'd9: rdata = {st_frames, 6'd0, st_fan_nack, st_nack, st_done, st_scale, st_accepted, st_idle, sticky_q};
 		4'd10: rdata = st_hdmi;
-		4'd11: rdata = st_dbg0;
-		4'd12: rdata = st_dbg1;
-		4'd13: rdata = st_dbg2;
 		default: rdata = 32'd0;
 	endcase
 end

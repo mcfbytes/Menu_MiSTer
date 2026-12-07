@@ -38,7 +38,7 @@ set_global_assignment -name VERILOG_MACRO "MISTER_LW=1"
 set_global_assignment -name VERILOG_MACRO "MISTER_LW_PAD=1"
 set_global_assignment -name VERILOG_MACRO "MISTER_LW_EVT=1"
 # Video, audio and DDR (ascal, the scan-out block, de25_hdmi_out, audio_out, ddr_axi4, the PLLs) with SHELL_CAPS bits
-# 1-3; without it the build is compile 1's shape (no picture, no DDR master).
+# 1-4; without it the build is compile 1's shape (no picture, no DDR master).
 set_global_assignment -name VERILOG_MACRO "MISTER_DE25_VIDEO=1"
 # the Menu: 2 KiB scaler bursts (ASCAL_BURST) and the OSD header rows, as menu.qsf sets for the DE10
 set_global_assignment -name VERILOG_MACRO "MENU_CORE=1"
