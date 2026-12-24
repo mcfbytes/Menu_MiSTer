@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The Menu core's files for the DE25-Nano build: files.qip's, with its Cyclone V PLL replaced by de25/rtl/pll.sv
 # (a module of the same name and ports, so menu.sv's pll instance is used unchanged). rtl/sdram.sv is not built:
-# the board has no SDRAM, and menu.sv instantiates none under MISTER_DE25.
+# menu.sv leaves the on-board SDRAM idle and instantiates no controller under MISTER_DE25.
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ../rtl/ddram.sv ]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ../rtl/console_out.sv ]
 set_global_assignment -name VERILOG_FILE       [file join $::quartus(qip_path) ../rtl/lfsr.v ]

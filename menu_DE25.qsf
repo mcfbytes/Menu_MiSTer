@@ -44,8 +44,8 @@ set_global_assignment -name VERILOG_MACRO "MISTER_DE25_VIDEO=1"
 set_global_assignment -name VERILOG_MACRO "MISTER_DE25_SI5332=1"
 # the Menu: 2 KiB scaler bursts (ASCAL_BURST) and the OSD header rows, as menu.qsf sets for the DE10
 set_global_assignment -name VERILOG_MACRO "MENU_CORE=1"
-# Not on this board in this revision: MISTER_OCRAM* (the build stops, naming de25_builds_no_OCRAM_tier),
-# MISTER_DUAL_SDRAM. The framework's other LW macros (Template.qsf) apply as they do there.
+# Not on this board: MISTER_DUAL_SDRAM. Not set here: MISTER_OCRAM* (docs/DE25.md, "The OCRAM mailbox").
+# The framework's other LW macros (Template.qsf) apply as they do there.
 
 # The shell's clocks first, before any IP's SDC: each IOPLL's SDC derives its clocks from a clock already on its
 # pad (BF23's or V16's), and creates one of its own there only if there is none (de25/de25.sdc). de25.qip lists the other two SDC files.
