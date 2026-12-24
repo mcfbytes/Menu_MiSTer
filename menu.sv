@@ -69,7 +69,9 @@ localparam CONF_STR = {
 
 wire forced_scandoubler;
 wire [31:0] status;
+`ifdef MISTER_DE25
 wire        clk_sys;
+`endif
 
 hps_io #(.CONF_STR(CONF_STR)) hps_io
 (
@@ -81,7 +83,11 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 
 ////////////////////   CLOCKS   ///////////////////
+`ifdef MISTER_DE25
 wire locked;
+`else
+wire locked, clk_sys;
+`endif
 pll pll
 (
 	.refclk(CLK_50M),
@@ -121,7 +127,6 @@ reg  [15:0] sdram_din;
 reg         sdram_we;
 reg         sdram_rd;
 reg  [15:0] cfg = 0;
-reg   [4:0] state = 0;
 
 `ifdef MISTER_DE25
 // The DE25-Nano's SDRAM is on the board (128 MB, as MiSTer's 128 MB module): reported, not probed. Its pins idle
@@ -132,6 +137,8 @@ assign {SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = '1;
 always @(posedge clk_sys) cfg <= 16'h8007;
 `else
 always @(posedge clk_sys) begin
+	reg [4:0] state = 0;
+
 	sdram_rd <= 0;
 	sdram_we <= 0;
 
@@ -232,13 +239,19 @@ ddram ddr
 
 reg        we;
 reg [28:0] addr = 0;
-reg  [4:0] clr_cnt = 9;
+`ifdef MISTER_DE25
+reg  [4:0] cnt = 9;   // at module scope: an initial value inside the block is loaded on every clock (Warning 16754)
+`endif
 
 always @(posedge clk_sys) begin
+`ifndef MISTER_DE25
+	reg [4:0] cnt = 9;
+
+`endif
 	if(~RESET & cfg[15] & ~ddr_pause) begin
-		clr_cnt <= clr_cnt + 1'b1;
-		we <= &clr_cnt;
-		if(clr_cnt == 8) addr <= addr + 1'd1;
+		cnt <= cnt + 1'b1;
+		we <= &cnt;
+		if(cnt == 8) addr <= addr + 1'd1;
 	end
 end
 
@@ -319,14 +332,26 @@ wire   i2s_data = crossed ? USER_IN[5] : USER_IN[2];
 wire   i2s_bclk = crossed ? USER_IN[4] : USER_IN[6];
 assign midi_rx  = crossed ? USER_IN[6] : USER_IN[4];
 
+`ifdef MISTER_DE25
 reg [15:0] i2s_buf = 0;
 reg  [4:0] i2s_cnt = 0;
 reg        i2s_clk = 0;
 reg        i2s_next = 0;
+`endif
 
 always @(posedge CLK_AUDIO) begin : i2s_proc
+`ifndef MISTER_DE25
+	reg [15:0] i2s_buf = 0;
+	reg  [4:0] i2s_cnt = 0;
+`endif
 	reg        clk_sr;
+`ifndef MISTER_DE25
+	reg        i2s_clk = 0;
+`endif
 	reg        old_clk, old_ws;
+`ifndef MISTER_DE25
+	reg        i2s_next = 0;
+`endif
 
 	// Debounce clock
 	clk_sr <= i2s_bclk;
