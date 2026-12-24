@@ -20,7 +20,7 @@
 
 // CONTRACT. The module menu.sv instantiates as `pll` (rtl/pll.v on the DE10, a Cyclone V PLL), with its ports,
 // so menu.sv builds unchanged. On the DE25 it wraps de25_pll_core, an IOPLL made by de25/ip/make-ip.sh for the
-// core's own frequencies (Menu: 100 and 100 MHz, de25/core_mhz) from refclk_hz.
+// core's own frequency (Menu: 100 MHz, clk_sys and CLK_VIDEO both, de25/core_mhz) from refclk_hz.
 // Its reset: refclk is CLK_50M, de25_top's stage-2 clock (BF23 through the gate that fab_clk_en opens on the first
 // FABRIC_CTRL.RELEASE), so it has no edge before the release. `por` starts at its configuration value (all ones)
 // and counts down on refclk, so the IOPLL is held in reset from configuration until 15 reference cycles after the
@@ -33,14 +33,13 @@ module pll
 	input  wire refclk,
 	input  wire rst,
 	output wire outclk_0,
-	output wire outclk_1,
 	output wire locked
 );
 
 reg [3:0] por = 4'hF;
 always @(posedge refclk) if (por != 4'd0) por <= por - 4'd1;
 
-de25_pll_core pll_core(.refclk(refclk), .rst(rst | (por != 4'd0)), .outclk_0(outclk_0), .outclk_1(outclk_1), .locked(locked));
+de25_pll_core pll_core(.refclk(refclk), .rst(rst | (por != 4'd0)), .outclk_0(outclk_0), .locked(locked));
 
 endmodule
 
