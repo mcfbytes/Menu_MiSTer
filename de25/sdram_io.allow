@@ -1,0 +1,18 @@
+# <pin>|<reason>: SDRAM pins without all three I/O registers, for port-check.py --post
+# The Menu writes zeros and reads nothing (de25/rtl/sdram_clear.sv): no DQ input register.
+SDRAM_DQ[0]|written with zeros and never read
+SDRAM_DQ[1]|written with zeros and never read
+SDRAM_DQ[2]|written with zeros and never read
+SDRAM_DQ[3]|written with zeros and never read
+SDRAM_DQ[4]|written with zeros and never read
+SDRAM_DQ[5]|written with zeros and never read
+SDRAM_DQ[6]|written with zeros and never read
+SDRAM_DQ[7]|written with zeros and never read
+SDRAM_DQ[8]|written with zeros and never read
+SDRAM_DQ[9]|written with zeros and never read
+SDRAM_DQ[10]|written with zeros and never read
+SDRAM_DQ[11]|written with zeros and never read
+SDRAM_DQ[12]|written with zeros and never read
+SDRAM_DQ[13]|written with zeros and never read
+SDRAM_DQ[14]|written with zeros and never read
+SDRAM_DQ[15]|written with zeros and never read

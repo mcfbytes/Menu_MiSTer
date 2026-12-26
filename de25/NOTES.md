@@ -1,11 +1,36 @@
 # The Menu core on the DE25-Nano: notes
 
 The framework is Template_MiSTer `de25-framework-next` 206dc07, unchanged. The core's own files are
-`menu_DE25.qpf/.qsf`, `de25/files_de25.qip`, `de25/rtl/pll.sv`, `de25/core_mhz`, `de25/sdc_disposition`,
-`de25/de10_revision`, `de25/tools/fwdref16788.allow` and this file.
+`menu_DE25.qpf/.qsf`, `de25/files_de25.qip`, `de25/rtl/pll.sv`, `de25/rtl/sdram_clear.sv`, `de25/core_mhz`,
+`de25/sdc_disposition`, `de25/sdram_io.allow`, `de25/de10_revision`, `de25/tools/fwdref16788.allow`,
+`tb/de25/menu_clear.sh`, `tb/de25/menu_clear_tb.sv` and this file.
 
 Under `MENU_CORE` the framework drives HDMI from reset, so the 1080p60 defaults show U-Boot's picture before any host
 command; and `ascal` fetches 2 KiB bursts.
+
+## The SDRAM (simulated, not built, not run on a board)
+
+The SDRAM keeps its contents over a core load, so a core that started after another one found that one's memory. Here
+`de25/rtl/sdram_clear.sv` writes zeros to all of chip 0, 64 MB, once after the PLL locks: 346 ms, its start-up included.
+
+- **On the DE10** (read in `menu.sv` and `rtl/sdram.sv`): one byte address every 32 clocks of 100 MHz, each word twice, so
+  3.125 MB/s over addresses 0 to 32 MB: 9 % after 1 s, 47 % after 5 s, all after 10.7 s, then again without end. On a
+  64 MB chip that is columns 0 to 511 only; chip 1 is never cleared. The console (F9) stops it. In the DDR the same
+  counter clears 0x2400_0000 to 0x3FFF_FFFF, starting 21 s after the start: one pass is 172 s.
+- **The DDR part is unchanged here**: the same text, addresses and rate, all inside the framework's DDR window.
+- **Clock:** 100 MHz with `SDRAM_CLK` half a period later, the 3DO port's setting and close to the PSX's and MemTest's
+  101.6 MHz at 180 degrees, which is clean on the board. Nothing is read, so only the write side counts.
+- **Single writes, one a clock,** in rows of 1024, as the DE10's mode register has it: no burst is ever under way when a
+  core load stops the clock, and a core's own PRECHARGE ALL closes the row that was open.
+- **Once, then refresh only** (every 7.68 us, both chips). Nobody else writes, so a second pass would change nothing and
+  keep the pins busy; without refresh the zeros would be gone after a few seconds in the menu.
+- **While a core is loaded** nothing refreshes the chip, about 2 s. That was so before; it can cost single bits.
+- **Chip 1** gets start-up and refresh, as on the DE10, and keeps its contents. `CHIPS = 2` clears it too, 690 ms.
+- **`DDRAM2`** is not cleared: nothing refreshes it during a core load and it calibrates again after it. A core that
+  needs zeros there has to write them itself.
+
+`tb/de25/menu_clear.sh`: `run`, `cut`, `old` (the text before must fail), `both` (`CHIPS` 2) and `F`
+(planted faults). All passed: every other output of `emu` is as before over 43 million clocks, the console among them.
 
 ## Upstream Release 20261203 (merged 2026-12-24, not built, not run on a board)
 
@@ -29,6 +54,10 @@ with this qsf's macros (no error, no implicit net; `ascal`, the PLLs, `cos` and 
 
 ## Open
 
-- **Framework request:** docs/DE25.md quotes this core's `core_mhz` as `100 100`; it is now `100`.
+- **Framework request:** docs/DE25.md says that the Menu holds `SDRAM_CKE` low; it runs the SDRAM now.
+- **The build with the SDRAM:** if the Fitter stops in `u2b2_re_network_tracer.cpp` (Minimig's tester did), drop the
+  fast output and output-enable registers of `SDRAM_DQ`; the data stays 0 through a row.
+- **Framework request:** docs/DE25.md quotes this core's `core_mhz` as `100 100`; it is now `100 100@5000ps`.
 - **Board test:** U-Boot's picture, then Main's menu; F1's backgrounds; F9's Linux console and F12 back, with text free
-  of torn or shifted lines; a 720p and a 1080p mode; PAL and NTSC menu output; a core load and the way back.
+  of torn or shifted lines; a 720p and a 1080p mode; PAL and NTSC menu output; a core load and the way back; CoCo3
+  twice in a row through the menu, which must cold-start both times.

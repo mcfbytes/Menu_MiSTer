@@ -84,7 +84,7 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 
 ////////////////////   CLOCKS   ///////////////////
 `ifdef MISTER_DE25
-wire locked;
+wire locked, clk_sdr;
 `else
 wire locked, clk_sys;
 `endif
@@ -93,6 +93,9 @@ pll pll
 	.refclk(CLK_50M),
 	.rst(0),
 	.outclk_0(clk_sys),
+`ifdef MISTER_DE25
+	.outclk_1(clk_sdr),
+`endif
 	.locked(locked)
 );
 
@@ -129,11 +132,9 @@ reg         sdram_rd;
 reg  [15:0] cfg = 0;
 
 `ifdef MISTER_DE25
-// The DE25-Nano's SDRAM is on the board (128 MB, as MiSTer's 128 MB module): reported, not probed. Its pins idle
-// with CKE low (both chips ignore commands; nCS2 is ~nCS, so one is always selected), NOP, DQ released.
-assign SDRAM_DQ = 'Z;
-assign {SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH} = 0;
-assign {SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = '1;
+// The DE25-Nano's SDRAM is on the board (128 MB, as MiSTer's 128 MB module): reported, not probed. It keeps its
+// contents over a core load, so chip 0 is cleared here, once (de25/rtl/sdram_clear.sv).
+sdram_clear sdr(.*, .clk(clk_sys));
 always @(posedge clk_sys) cfg <= 16'h8007;
 `else
 always @(posedge clk_sys) begin
