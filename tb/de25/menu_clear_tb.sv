@@ -145,8 +145,8 @@ assign dataout = outclock ? datain_h : datain_l;
 endmodule
 
 module menu_clear_tb;
-real    cut_ms = 0, t_ms = 430;
-bit     fb = 0, both = 0;
+real    cut_ms = 0, t_ms = 780;
+bit     fb = 0;
 bit [63:0] noise = 64'h123456789abcdef1;
 bit     CLK_50M = 0, CLK_AUDIO = 0, RESET = 1;
 always #10 CLK_50M = ~CLK_50M;
@@ -222,7 +222,7 @@ assign dq_c =  sel && (oe0 || oe1) ? (oe0 ? q0 : q1) : 16'hzzzz;
 mc_chip #(.ID(0)) c0(.clk(ck), .cke(cke), .ncs(cs),  .nras(ras), .ncas(cas), .nwe(we), .dqml(ml), .dqmh(mh), .quiet(glitch), .ba(ba), .a(a), .d(d), .oe(oe0), .q(q0));
 mc_chip #(.ID(1)) c1(.clk(ck), .cke(cke), .ncs(~cs), .nras(ras), .ncas(cas), .nwe(we), .dqml(ml), .dqmh(mh), .quiet(glitch), .ba(ba), .a(a), .d(d), .oe(oe1), .q(q1));
 
-integer bad = 0, left0 = 0, left1 = 0, kept1 = 0, other = 0, hole = 0;
+integer bad = 0, left0 = 0, left1 = 0, other = 0, hole = 0, other1 = 0, hole1 = 0;
 bit [15:0] v, x;
 bit [24:0] w;
 real t_done;
@@ -235,13 +235,13 @@ task automatic go(input bit isw, input bit [26:0] b, input bit [15:0] val);
 endtask
 
 initial begin
-	void'($value$plusargs("cut=%f", cut_ms)); void'($value$plusargs("t=%f", t_ms)); both = $test$plusargs("both") != 0;
+	void'($value$plusargs("cut=%f", cut_ms)); void'($value$plusargs("t=%f", t_ms));
 	// the DDR clearing's first 64 MB (21 s) write nothing: start it just below
 	#100 menu.addr = 29'h3FFFE00; prev.addr = 29'h3FFFE00;
 	fork begin #3000 RESET = 0; #4000000 fb = 1; #20000000 fb = 0; end join_none
 	#((cut_ms > 0 ? cut_ms : t_ms) * 1000000.0 + $urandom % 10);
 	// ---- the cut: no clock from here; one edge with any command but a WRITE on the pins as they float
-	t_done = c0.t_lastwr;
+	t_done = c1.n_wr != 0 ? c1.t_lastwr : c0.t_lastwr;
 	glitch = 1; g = 25'($urandom);
 	if (g[17:15] == 3'b010) g[17:15] = 3'b111;   // {nWE, nRAS, nCAS} of a WRITE is 0 1 0
 	g_ck = 0; #5 g_ck = 1; #5 g = '1;
@@ -249,17 +249,18 @@ initial begin
 		w = 25'(i);
 		if (c0.mem[i] != 0) begin left0++; if (c0.mem[i] != c0.fill(w)) other++; end
 		else if (left0 != 0) hole++;
-		if (c1.mem[i] == c1.fill(w)) kept1++;
-		if (c1.mem[i] != 0) left1++;
+		if (c1.mem[i] != 0) begin left1++; if (c1.mem[i] != c1.fill(w)) other1++; end
+		else if (left1 != 0) hole1++;
 	end
-	$display("menu: %0d WRITEs, the last %0.3f ms after the start; chip 0: %0d words not zero, %0d of them changed, %0d zeros after the first; chip 1: %0d of 33554432 as before, %0d not zero",
-		c0.n_wr, t_done / 1e6, left0, other, hole, kept1, left1);
+	$display("menu: %0d WRITEs, the last %0.3f ms after the start; chip 0: %0d words not zero, %0d of them changed, %0d zeros after the first; chip 1: %0d not zero, %0d changed, %0d zeros after the first",
+		c0.n_wr + c1.n_wr, t_done / 1e6, left0, other, hole, left1, other1, hole1);
 	$display("menu: chip errors %0d and %0d; refreshes %0d and %0d, the longest 8192 in %0.2f and %0.2f ms; %0d clocks beside the text before, %0d differ; DDR %0d writes %0d reads",
 		c0.errors, c1.errors, c0.n_ref, c1.n_ref, c0.worst / 1e6, c1.worst / 1e6, compared, differ, n_ddrw, n_ddrr);
 	if (c0.errors + c1.errors + c0.n_rd + c1.n_rd + differ + other != 0) bad++;
-	if (both ? left1 != 0 : kept1 != 1<<25 || c1.n_wr != 0) bad++;
+	if (other1 != 0 || hole1 != 0) bad++;
+	if (left0 != 0 && (left1 != 1<<25 || c1.n_wr != 0)) bad++;   // chip 0 whole before chip 1 begins
 	if (c0.worst > 64e6 || (cut_ms == 0 && t_ms > 420 && c0.worst == 0)) bad++;
-	if (cut_ms == 0 && left0 != 0) bad++;
+	if (cut_ms == 0 && left0 + left1 != 0) bad++;
 	if (hole != 0) bad++;                  // the rows are cleared in order: a cut leaves one border
 	// ---- the next core starts, writes and reads both chips
 	#100000 c0.epoch(); c1.epoch(); sel = 1; #1 glitch = 0; on = 1;

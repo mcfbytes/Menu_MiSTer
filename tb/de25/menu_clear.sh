@@ -1,12 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The Menu's clearing of the board's SDRAM (menu_clear_tb.sv): menu.sv whole, two strict chip models full of old words.
-#   run        430 ms: chip 0 all zero, no limit of the chip broken, every other output as BASE's menu.sv drives it
-#   cut MS...  a core load at MS milliseconds: zeros up to one border, and the next core's start-up works
+#   run        780 ms: both chips all zero, no limit of the chip broken, every other output as BASE's menu.sv drives it
+#   cut MS...  a core load at MS milliseconds: zeros up to one border, chip 0 before chip 1, and the next core's start-up works
 #   old        BASE's text in place of the present one must fail
-#   both       CHIPS = 2, not what is built: both chips all zero
 #   F          each planted fault must fail
-# usage: tb/de25/menu_clear.sh run | cut MS... | old | both | F    needs verilator 5 and git; env: BASE (faf694f), TMPDIR
+# usage: tb/de25/menu_clear.sh run | cut MS... | old | F    needs verilator 5 and git; env: BASE (faf694f), TMPDIR
 set -eu
 cd "$(dirname "$0")/../.."
 BASE=${BASE:-faf694f}
@@ -41,8 +40,6 @@ cut) shift; build new menu.sv de25/rtl/sdram_clear.sv
 	for m in "$@"; do echo "-- cut at $m ms"; sim new +cut="$m" "+verilator+seed+$(echo "$m" | tr -d . | sed 's/^0*//')" | tee "$O/out"; grep -q '^PASS' "$O/out" || fail=1; done;;
 old) build old "$O/base.sv" de25/rtl/sdram_clear.sv; sim old +t=360 | tee "$O/out"
 	if grep -q '^FAIL' "$O/out"; then echo "ok   $BASE's text fails"; else fail=1; fi;;
-both) sed 's/sdram_clear sdr(/sdram_clear #(.CHIPS(2)) sdr(/' menu.sv > "$O/both.sv"; build both "$O/both.sv" de25/rtl/sdram_clear.sv
-	sim both +both +t=780 | tee "$O/out"; grep -q '^PASS' "$O/out" || fail=1;;
 F)	fault() {   # NAME WHAT MS SED
 		sed "$4" de25/rtl/sdram_clear.sv > "$O/$1.sv"
 		cmp -s "$O/$1.sv" de25/rtl/sdram_clear.sv && { echo "FAIL fault $1: changes nothing"; fail=1; return; }
@@ -59,8 +56,10 @@ F)	fault() {   # NAME WHAT MS SED
 	fault dqm  "the high byte masked"                   +cut=1  "s/c_a <= {3'b000, col/c_a <= {3'b100, col/"
 	fault oe   "DQ not driven"                          +cut=1  "s/dq_oe     <= c_cmd == WR/dq_oe     <= 1'b0/"
 	fault data "ones on DQ with a WRITE"                +cut=1  "s/{16{c_cmd == ACT}}/{16{c_cmd == WR}}/"
-	fault last "the last row left out"                  +t=360  "s/32768 - 1/32768 - 2/"
-	fault slow "a refresh each 10 us once it is done"   +t=430  "s/T_IDLE = 11'd767/T_IDLE = 11'd999/";;
-*) echo "usage: tb/de25/menu_clear.sh run | cut MS... | old | both | F" >&2; exit 2;;
+	fault last "the last row left out"                  +t=780  "s/32768 - 1/32768 - 2/"
+	fault first "chip 1 before chip 0"                  +cut=1  "s/c_chip <= row\[15\]/c_chip <= ~row[15]/"
+	fault one  "chip 0 not refreshed while chip 1 is written" +t=780 "s/t == 11'd1) begin c_cmd <= REF/t == 11'd1) begin c_cmd <= row[15] \&\& !t[0] ? NOP : REF/; s/T_REF2 + 11'd1) begin c_cmd <= REF/T_REF2 + 11'd1) begin c_cmd <= row[15] \&\& !t[0] ? NOP : REF/"
+	fault slow "a refresh each 10 us once it is done"   +t=780  "s/T_IDLE = 11'd767/T_IDLE = 11'd999/";;
+*) echo "usage: tb/de25/menu_clear.sh run | cut MS... | old | F" >&2; exit 2;;
 esac
 [ $fail = 0 ] && echo "menu_clear $1: PASS" || { echo "menu_clear $1: FAIL"; exit 1; }

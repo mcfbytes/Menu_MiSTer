@@ -8,10 +8,11 @@ The framework is Template_MiSTer `de25-framework-next` 206dc07, unchanged. The c
 Under `MENU_CORE` the framework drives HDMI from reset, so the 1080p60 defaults show U-Boot's picture before any host
 command; and `ascal` fetches 2 KiB bursts.
 
-## The SDRAM (simulated and built, not run on a board)
+## The SDRAM (simulated, not run on a board)
 
 The SDRAM keeps its contents over a core load, so a core that started after another one found that one's memory. Here
-`de25/rtl/sdram_clear.sv` writes zeros to all of chip 0, 64 MB, once after the PLL locks: 346 ms, its start-up included.
+`de25/rtl/sdram_clear.sv` writes zeros to all 128 MB once after the PLL locks: chip 0 is done after 346 ms, its start-up
+included, and chip 1 after 692 ms.
 
 - **On the DE10** (read in `menu.sv` and `rtl/sdram.sv`): one byte address every 32 clocks of 100 MHz, each word twice, so
   3.125 MB/s over addresses 0 to 32 MB: 9 % after 1 s, 47 % after 5 s, all after 10.7 s, then again without end. On a
@@ -25,12 +26,13 @@ The SDRAM keeps its contents over a core load, so a core that started after anot
 - **Once, then refresh only** (every 7.68 us, both chips). Nobody else writes, so a second pass would change nothing and
   keep the pins busy; without refresh the zeros would be gone after a few seconds in the menu.
 - **While a core is loaded** nothing refreshes the chip, about 2 s. That was so before; it can cost single bits.
-- **Chip 1** gets start-up and refresh, as on the DE10, and keeps its contents. `CHIPS = 2` clears it too, 690 ms.
+- **Chip 0 first, whole, then chip 1.** Both are refreshed from the start on, so a core loaded after 0.35 s finds chip 0
+  clean. The DE10 never clears chip 1; here Saturn has its sound RAM there, which the DE10 has in chip 0.
 - **`DDRAM2`** is not cleared: nothing refreshes it during a core load and it calibrates again after it. A core that
   needs zeros there has to write them itself.
 
-`tb/de25/menu_clear.sh`: `run`, `cut`, `old` (the text before must fail), `both` (`CHIPS` 2) and `F`
-(planted faults). All passed: every other output of `emu` is as before over 43 million clocks, the console among them.
+`tb/de25/menu_clear.sh`: `run`, `cut`, `old` (the text before must fail) and `F` (planted faults). All
+passed: every other output of `emu` is as before over 78 million clocks, the console among them.
 
 ## Upstream Release 20261203 (merged 2026-12-24, not built, not run on a board)
 
@@ -54,10 +56,9 @@ with this qsf's macros (no error, no implicit net; `ascal`, the PLLs, `cos` and 
 
 ## Open
 
-- **Framework request:** docs/DE25.md says that the Menu holds `SDRAM_CKE` low; it runs the SDRAM now.
-- **The build:** 11,896 ALMs, setup slack 0.230 ns, all 16 `SDRAM_DQ` data and enable registers in the I/O cells. Constant data
+- **The build with chip 0 alone:** 11,896 ALMs, setup slack 0.230 ns, all 16 `SDRAM_DQ` data and enable registers in the I/O cells. Constant data
   has no register there, and the Fitter refused the enable without one (Error 24873).
-- **Framework request:** docs/DE25.md quotes this core's `core_mhz` as `100 100`; it is now `100 100@5000ps`.
+- **Framework request:** docs/DE25.md is corrected here for the running SDRAM and `core_mhz`; the framework needs the same.
 - **Board test:** U-Boot's picture, then Main's menu; F1's backgrounds; F9's Linux console and F12 back, with text free
   of torn or shifted lines; a 720p and a 1080p mode; PAL and NTSC menu output; a core load and the way back; CoCo3
   twice in a row through the menu, which must cold-start both times.

@@ -19,8 +19,8 @@
 `default_nettype none
 
 // Once after the PLL locks: start-up, then zeros in every word of the first CHIPS chips (IS42VM16320G: 4 banks, 8192
-// rows, 1024 columns), 0.35 s a chip. Then refresh only, so the zeros stay until a core is loaded. It never reads.
-module sdram_clear #(parameter integer CHIPS = 1) (
+// rows, 1024 columns), chip 0 first, 0.35 s each, both refreshed all the time. Then refresh only. It never reads.
+module sdram_clear #(parameter integer CHIPS = 2) (
 	inout  wire [15:0] SDRAM_DQ,
 	output reg  [12:0] SDRAM_A,
 	output wire        SDRAM_DQML,
