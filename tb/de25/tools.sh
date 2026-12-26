@@ -6,6 +6,7 @@
 #   A3  the expected HPS IO hash, a PLL site in bank 3A, lint before the compile, initial values in core files
 #   A4  the DE10 project's SDC files and macros, PLL frequencies, the SDRAM pins' registers, the DDR ports' clocks
 #   A5  Verilog that Quartus Prime Pro refuses in elaboration, against tools/elab.txt, and pll_audio's site
+#   A6  the messages build.sh's reports step picks out: Warning 16788, and the block RAMs of Warning 20223
 # The project is made up (scratch); Quartus is a stub that hands out tb/de25/tools/*.txt, cut from real 26.3 reports
 # by tools/cut.py. psx-casc5 is a PSX fit that missed recovery timing; minimig-g1e.log is the last timing run of a
 # Minimig build whose SDC matched nothing (only its log was kept), added to the NES's panels.
@@ -299,6 +300,7 @@ post() {
 	for i in $ips; do echo "set_global_assignment -name IP_FILE de25/ip/de25_pll_$i.ip" >> "$D/Template_DE25.qsf"; done
 	for x in "$@"; do printf '%b\n' "${x#*=}" > "$D/${x%%=*}"; done
 	if [ -n "${E:-}" ]; then sed "${E#*:}" "$D/r.${E%%:*}.rpt" > "$D/e"; cmp -s "$D/e" "$D/r.${E%%:*}.rpt" && echo "tools.sh: the edit $E changes nothing" && return 9; cp "$D/e" "$D/r.${E%%:*}.rpt"; fi
+	[ -z "${F:-}" ] || { sed "${F#*:}" "$D/r.${F%%:*}.rpt" > "$D/e" && cp "$D/e" "$D/r.${F%%:*}.rpt"; }
 	python3 -I "$D/de25/tools/port-check.py" --post Template_DE25 "$D/r.fit.rpt" "$D/r.sta.rpt"
 }
 # pre [FILE=TEXT ...]: port-check.py --pre on the Template with TEXT added to each FILE ("-FILE": removed first)
@@ -370,6 +372,14 @@ a4() {
 	want 1 'SDRAM_A\[10\] has no output register' "A4 an address pin without its output register" post nes
 	E='syn:/SDRAM_nCS"/d'
 	want 1 'SDRAM_nCS has no output register' "A4 a pin with no register that synthesis does not call constant" post nes
+	E='fit:/^; SDRAM_A\[\(4\|7\|8\|9\|12\)\] /s/ ; yes ; no ; / ; no ; no ; /'
+	want 1 'SDRAM_A\[8\] has no output register' "A4 five address pins without a register" post nes
+	F='syn:/SDRAM_CKE/s/^\( *Warning (13410): Pin "\)SDRAM_CKE\(".*\)/&\n\1SDRAM_A[4,7..9,12]\2/'
+	want 0 'passed, 0 findings' "A4 the same, constant, in one list (Vectrex's case)" post nes
+	F=${F%,12]*}]${F##*,12]}
+	want 1 'SDRAM_A\[12\] has no output register' "A4 a list without the last of them" post nes
+	grep -Eq 'SDRAM_A\[(4|7|8|9)\] has' "$O/log" && no "A4 ... and only that one" || ok "A4 ... and only that one"
+	F=
 	E='fit:/^; SDRAM_DQ\[3\] /d'
 	want 1 '15 SDRAM_DQ pins' "A4 a pin table without a DQ pin" post nes
 	E='syn:/SDRAM_CLK/d'
@@ -393,6 +403,9 @@ a4() {
 	E='sta:/p_ram1|f_cmd|g_x.ddrf_w_lwgray/s/ ; sys_top|emu|pll[^ ]* ; / ; ; /'
 	want 1 'no CDC row' "A4 a port whose clock no row names" post snes
 	# Minimig's DDRAM_CLK comes from a clock switch (PAL, NTSC): two clocks in one cell
+	# the Design Assistant also lists the switched registers themselves, with a sentence for the third cell (C128's case)
+	E='sta:/^; sys_top|ddr_axi4|p_ram1|f_cmd|g_x.ddrf_w_lwgray/s/.*/&\n; sys_top|ddr_axi4|p_ram1|f_cmd|g_x.ddrf_w_lwgray[0] ; a_clk   b_clk ; More than one clock feeds this register'"'"'s clock port. ; ;/'
+	want 0 'passed, 0 findings' "A4 a switched port with the Design Assistant's sentence" post minimig
 	E='sta:/de25_pll_vid_outclk0 ; Generated/s/ 114.55 MHz/ 171.82 MHz/'
 	want 1 ' DDRAM_CLK is .*pll_vid_outclk0 at 171.82 MHz: above 160' "A4 only the second of a switched port's clocks too fast" post minimig
 	E='sta:/de25_pll_core_outclk0 ; Generated/s/ 113.5 MHz/ 171.82 MHz/'
@@ -446,7 +459,44 @@ a5() {
 	done
 }
 
-[ $# -gt 0 ] || set -- A1 A2 A3 A4 A5
+# ram NAME FILE [PORTS]: Quartus's Warning 20223 on the block RAM sys_top|emu|NAME, whose pointer FILE writes; with PORTS
+# the RAM is in the netlist and its generated text has them
+ram() {
+	echo "Warning (20223): Read address register '$1_rp_1[0]' has been absorbed into RAM 'sys_top|emu|$1' and its power up value of GND cannot be guaranteed. File: /w/$2 Line: 43" >> "$P/next.syn"
+	[ $# -gt 2 ] || return 0
+	echo ";    |auto_generated| ; 0 (0) ; 64 ; sys_top|emu|$1_rtl_0|auto_generated ; altera_syncram_$1 ; work ;" >> "$P/next.syn"
+	mkdir -p "$P/tmp-clearbox/T_DE25/1804"
+	echo "--altera_syncram DEVICE_FAMILY=\"Agilex 5\" WIDTHAD_A=2 $3 CARRY_CHAIN=\"MANUAL\"" > "$P/tmp-clearbox/T_DE25/1804/altera_syncram_$1.tdf"
+}
+a6() {
+	L=de25/tools/addrreg20223.allow
+	# a line of a data file whose number is a message's (CDi's display_pixels.mem)
+	project; echo 'Warning (21498): Verilog HDL warning at x.mem(16788): entry size 12 at rtl/x.mem:16788 does not match memory width 10 File: /w/rtl/x.mem Line: 16788' >> "$P/next.syn"
+	want 0 'DONE' "A6 line 16788 of a data file" build
+	echo 'Warning (16788): Net "gone" does not have a driver at x.sv(7) File: /w/rtl/x.sv Line: 7' >> "$P/next.syn"
+	want 1 'a Warning 16788 that .* does not list' "A6 a real Warning 16788" build
+
+	project; want 0 'Warning 20223: 0 block RAMs' "A6 no RAM pointer" build
+	# CDi's case: the order FIFO's read pointer went into an M20K whose address waits
+	project; ram ord de25/rtl/mux.sv "address_a address_b addressstall_b clock0 data_a q_b wren_a"
+	want 0 '^  mux.sv ord: address register ord_rp \(de25/rtl/mux.sv:43\), HELD until its first load$' "A6 a pointer that waits is listed, not a stop" build
+	grep -q 'Warning 20223: 1 block RAMs .* 1 not in' "$O/log" && ok "A6 ... and counted" || no "A6 ... and counted"
+	printf '# reset before the first read\nmux.sv ord\n' >> "$P/$L"
+	want 0 'ord: .* HELD until its first load, allowed$' "A6 the same, looked at" build --from reports
+	grep -q 'Warning 20223: 1 block RAMs .* 0 not in' "$O/log" && ok "A6 ... and counted" || no "A6 ... and counted"
+	project; ram rom rtl/rom.v "address_a clock0 clocken0 q_a"
+	want 0 'rom.v rom: .* HELD' "A6 one with a clock enable" build
+	project; ram pf rtl/csw.sv "address_a address_b clock0 data_a q_b wren_a"
+	want 0 'csw.sv pf: .* loads every clock$' "A6 one that loads every clock" build
+	project; ram gone rtl/x.sv
+	want 0 'x.sv gone: .* not in the netlist$' "A6 a RAM synthesis swept" build
+	project; ram ord rtl/mux.sv "address_a clock0 q_a"; rm -r "$P/tmp-clearbox"
+	want 0 'mux.sv ord: .* no clearbox text$' "A6 a RAM whose text is gone" build
+	project; ram o_v_poly_mem sys/ascal.vhd "address_a addressstall_b"
+	want 0 'Warning 20223: 0 block RAMs' "A6 the shell's own are not listed" build
+}
+
+[ $# -gt 0 ] || set -- A1 A2 A3 A4 A5 A6
 for arm in "$@"; do
 	case $arm in
 		A1) a1;;
@@ -454,6 +504,7 @@ for arm in "$@"; do
 		A3) a3;;
 		A4) a4;;
 		A5) a5;;
+		A6) a6;;
 		*) echo "usage: tb/de25/tools.sh [A1 ...] | F [NAME ...]" >&2; exit 2;;
 	esac
 done

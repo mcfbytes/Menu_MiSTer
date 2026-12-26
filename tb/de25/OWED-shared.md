@@ -66,8 +66,9 @@ reads it. The read latencies and every other line are the DE10's. It costs 2 M20
   altsyncram's order for ports of unequal width. The bench's altsyncram model has that order from the documentation;
   no Cyclone V run was compared.
 - The bench covers `OCTAL=0` only; `OCTAL=1` (no core in the clones sets it) is in arm E.
-- An upstream point, the same on both boards and not changed: an ack still under way when CMD12 stops a read can end
-  after the next command and count as that command's first block. The bench waits for the host between commands.
+- An ack still under way when CMD12 stops a read could end after the next command and count as that command's first block. Upstream's
+  text has it on both boards; corrected here (`docs/DE25.md`, T) after TSConf's Wild Commander failed on a board and a simulation showed this.
+  `sd_card_tb.sv` waits for the host between commands and does not see it; arm O (`sd_overlap_tb.sv`) does not wait.
 - Owed in Quartus: one synthesis of a core that lists it (AcornAtom, or QL for `WIDE=1`): `h2s` and `s2h` as M20K.
 - Owed on a board: a card image that boots, and a file written and read again after a remount, on one core with
   `WIDE=0`, on QL, and on MSX (two clocks).

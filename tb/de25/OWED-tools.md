@@ -1,6 +1,6 @@
-# Owed: the build and porting checks (A1 to A4)
+# Owed: the build and porting checks (A1 to A6)
 
-Run so far, on the host only: `tb/de25/tools.sh` (186 cases) and `tb/de25/tools.sh F` (81 planted faults, each
+Run so far, on the host only: `tb/de25/tools.sh` (203 cases) and `tb/de25/tools.sh F` (92 planted faults, each
 caught), with Quartus stubbed and reports cut from saved 26.3 builds; `build.sh --from reports` with all its real tools
 on the saved menu, MemTest, NES, SNES and N64 builds (before the review's fixes) and on the saved Template build (after
 them: exit 0), and `port-check.py --post` on the saved Minimig build in its own tree. **No Quartus, no container and no board has run any of it.**

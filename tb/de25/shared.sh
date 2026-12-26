@@ -1,13 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The optional shared files a core lists itself, in the text this board's build reads. One ok/FAIL line a run.
-#   tb/de25/shared.sh [V] [R] [S] [E] [F]      (default: V R S E)
+#   tb/de25/shared.sh [V] [R] [S] [O] [E] [F]      (default: V R S O E)
 #   V  sync polarity: sys/video_cleaner.sv and sys/arcade_video.v (with sys/de25/sync_fix.sv) on tb/de25/sync_tb.sv, both
 #      syncs active high and low; the DE10's text gives the same outputs on every clock
 #   R  sys/arcade_video.v's screen_rotate on tb/de25/rotate_tb.sv: every pixel of a frame at its rotated address, with a
 #      memory that is never busy (both texts), and that takes a write every 72, 40 or 29 ns (DDRAM; between; _LL's target)
 #   S  sys/sd_card.sv on tb/de25/sd_card_tb.sv: CMD17, 18, 24, 25, 8 and 16 bits wide, equal and unequal clocks; the
 #      DE10's text (on a model of its altsyncram) gives the same outputs on every clock
+#   O  sys/sd_card.sv on tb/de25/sd_overlap_tb.sv: commands and resets while the host still answers an earlier request
 #   E  elaboration with the real video_mixer chain (verilator --lint-only): every DW and GAMMA of arcade_video,
 #      screen_rotate, video_cleaner, sd_card; without sync_fix.sv it must fail
 #   F  planted faults: each must turn its run red. "pro" is Quartus Prime Pro's reading of an initial value declared in
@@ -181,6 +182,30 @@ arm_S() {
 	done
 }
 
+# name|WIDE|plusargs: the DE10's link, a middle one, this board's (2.8 us a word is computed, not measured), then resets
+ovl_cases() { cat <<'EOF'
+de10_link|0|+bt=520
+middle|0|+bt=1250 +wr=1
+slow|0|+bt=2800 +wr=1 +seed=3
+slow_wide|1|+bt=2800 +wr=1 +seed=4 +poll=100
+reset|0|+bt=1250 +wr=1 +rst=1 +poll=600 +seed=5 +n=150
+reset_wide|1|+bt=2800 +wr=1 +rst=1 +poll=600 +seed=6 +n=150
+EOF
+}
+ovl_build() {    # OUT WIDE de10|de25 [FILE]: sd_overlap_tb on that text
+	rx=${RELAX#-DDE10_TEXT}; [ "$3" = de10 ] && rx="$RELAX -DSDC_ALTSYNCRAM"
+	text "${4:-sys/sd_card.sv}" "$O/$1.v" "$3" as >/dev/null
+	comp "$1" sd_overlap_tb "$rx -Psd_overlap_tb.WIDE=$2" tb/de25/sd_overlap_tb.sv tb/de25/sd_card_tb.sv "$O/$1.v"
+}
+arm_O() {
+	ovl_cases > "$O/ovl.lst"
+	for wd in 0 1; do ovl_build "O_$wd" $wd de25 || no "O WIDE $wd: compile ($O/O_$wd.err)"; done
+	while IFS='|' read -r n wd a; do
+		# shellcheck disable=SC2086
+		if go "O_$wd" "O_$n" $a; then echo "ok   O $n: $(grep '^sd_overlap_tb:' "$O/O_$n.log")"; else no "O $n: $(grep -m1 '^FAIL' "$O/O_$n.log")"; fi
+	done < "$O/ovl.lst"
+}
+
 arm_E() {
 	command -v verilator >/dev/null || { echo "tb/de25/shared.sh: arm E: no verilator" >&2; exit 2; }
 	SEEN='^%Error|^%Warning-(IMPLICIT|MULTIDRIVEN).*(arcade_video|sync_fix|video_cleaner|sd_card)'
@@ -245,6 +270,17 @@ sdc_write_lane|1|s/if(buffer_wr && (!WIDE || buffer_ptr\[0\] == n))/if(buffer_wr
 sdc_host_buffer|0|s/host_addr = {sd_buf,/host_addr = {spi_buf,/
 sdc_any_ack|0|s/if(sd_ack & sd_buff_wr) h2s/if(sd_buff_wr) h2s/
 EOF
+	# commands over an unfinished answer: the DE10's text, which has no such guard, and each part of the guard gone
+	if ovl_build F_ovl 0 de10; then red sdc_overlap_de10 F_ovl +bt=1250 +wr=1; else no "F sdc_overlap_de10: not built"; fi
+	while IFS='|' read -r n s; do
+		if mutant sys/sd_card.sv "$s" "$O/F_$n.src" && ovl_build "F_$n" 0 de25 "$O/F_$n.src"; then red "$n" "F_$n" +bt=1250 +wr=1 +rst=1 +poll=600 +seed=5 +n=150
+		else no "F $n: not built"; fi
+	done <<'EOF'
+sdc_no_wait|s/^wire       busy     = .*/wire busy = 1'b0;/
+sdc_no_quiet|s/quiet <= 21'h100000/quiet <= 21'h0/
+sdc_same_buffer|s/<= sd_buf + 2'd2;/<= 0;/
+sdc_write_now|s/if(restart | busy) wr_wait <= 1;/if(1'b0) wr_wait <= 1;/
+EOF
 	m=$O/F_sf.sv
 	if mutant sys/de25/sync_fix.sv "s/^\t\tpol <= cnt\[31\];/\t\tpol <= 1'b0;/" "$m" && sync_build F_sf_pol ARC de25 as "$m"; then red sync_fix_pol F_sf_pol +hlow=1
 	else no "F sync_fix_pol: not built"; fi
@@ -253,7 +289,7 @@ EOF
 	else no "F sync_fix_ports: not built"; fi
 }
 
-for a in ${*:-V R S E}; do
-	case $a in V|R|S|E|F) "arm_$a";; *) echo "tb/de25/shared.sh: no arm $a" >&2; exit 2;; esac
+for a in ${*:-V R S O E}; do
+	case $a in V|R|S|O|E|F) "arm_$a";; *) echo "tb/de25/shared.sh: no arm $a" >&2; exit 2;; esac
 done
-if [ $bad -eq 0 ]; then echo "PASS tb/de25/shared.sh (${*:-V R S E})"; else echo "FAIL tb/de25/shared.sh: $bad"; exit 1; fi
+if [ $bad -eq 0 ]; then echo "PASS tb/de25/shared.sh (${*:-V R S O E})"; else echo "FAIL tb/de25/shared.sh: $bad"; exit 1; fi

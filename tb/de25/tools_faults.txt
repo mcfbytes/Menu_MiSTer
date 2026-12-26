@@ -61,6 +61,9 @@ A4_SWITCH|A4|port-check.py|s/ else f\[2\].split())/ else [])/
 A4_SECOND|A4|port-check.py|s/ else f\[2\].split())/ else f[2].split()[:1])/
 A4_UNKNOWN|A4|port-check.py|s/^                err('(f) %s: %s is %s in the CDC row/                print('(f) %s: %s is %s in the CDC row/
 A4_NOROW|A4|port-check.py|s/if name in built and not clock.get(name):/if False:/
+A4_LIST|A4|port-check.py|s/in m.group(2).split(','):/in m.group(2).split(',')[:1]:/
+A4_RANGE|A4|port-check.py|s/range(ends\[0\], ends\[-1\] + 1)/ends/
+A4_SENTENCE|A4|port-check.py|s/ and not f\[2\].startswith('More than one clock feeds ')//
 A4_IPGEN|A4|build.sh|s/^		return \$miss$/		return 0/
 A4_IPACC|A4|build.sh|s/grep -q "^\$o|\[0-9\]"/grep -q "[0-9]"/
 A4_STAMP|A4|build.sh|s/^	mv de25\/ip\/inputs.sha256 de25\/ip\/inputs.sha256.pending$/	cp de25\/ip\/inputs.sha256 de25\/ip\/inputs.sha256.pending/
@@ -80,3 +83,11 @@ A5_SKIP|A5|lint-a5.sh|s/^for m in rd.skipped: .*/pass/
 A5_PARAM|A5|lint-a5.sh|s/(note if x.param else err)/(note)/
 A5_AUDIO|A5|lint-a5.sh|s/ and not DEFS & AUD_CLK_BR:$/:/
 A5_SITE|A5|lint-a5.sh|s/not m.group(1).startswith('IOPLL_X63_')/True/
+A6_NUMBER|A6|build.sh|s/(Warning|Info) \\((16746/\\((16746/
+A6_LISTED|A6|build.sh|s/^	sed '1d; \$d' "\$out\/\$rev.addrreg.txt"$/	:/
+A6_HELD|A6|addrreg.py|s/addressstall_|//
+A6_ENABLE|A6|addrreg.py|s/|\\bclocken\\d//
+A6_NET|A6|addrreg.py|s/if ram not in ent:/if False:/
+A6_TEXT|A6|addrreg.py|s/elif '?' in ports.split():/elif False:/
+A6_SHELL|A6|addrreg.py|s/path.startswith(('sys\/', 'ip\/')) or //;s/ or not ram.startswith('sys_top|emu|')//
+A6_ALLOW|A6|addrreg.py|s/seen = name in ok/seen = False/

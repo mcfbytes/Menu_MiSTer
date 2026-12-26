@@ -405,7 +405,7 @@ wire        clk_100_bus = clk_ddr;
 wire        clk_100_bus = 1'b0;
 `endif
 
-wire        released;            // RELEASE as stage 2 sees it: lw_gp's register, once rst_lw has ended
+wire        released;            // RELEASE as stage 2 sees it: lw_gp's register, once rst_lw and INIT_HOLD have ended
 wire        rst_lw, rst_50, rst_sys, rst_vid, rst_ram;   // each stage-2 domain's reset (rst_fab)
 
 wire [31:0] gp_out;              // GPO as lw_gp holds it on clk_br: the last stored word
@@ -577,12 +577,10 @@ reg         arxy `DE25_I(1'b0);
 /////////////////////////  Resets  ////////////////////////////////
 // clk_br's reset (rst_shell) comes from de25_top. Stage 2's (rst_fab) are made here, one de25_rst_sync per
 // domain, each asserted asynchronously by ninit_done | h2f_reset | ~RELEASE and released on its clock's third edge.
-// Stage 2's clocks keep running after a warm reboot, so these resets take effect at once. `released`, what lw_gp
-// shows as SHELL_STAT.released and masks the window with, is RELEASE once the window's domain is out of reset, so
-// an access that follows it is served (clk_lw is clk_br's own pin through the other gate: one clock for timing).
+// Stage 2's clocks keep running after a warm reboot, so these resets take effect at once. `released` (below, behind
+// init_done) comes after them and after the core's start-up hold, on clk_br's own pin: one clock for timing.
 
 wire fab_src = ninit_done | ~hps_rst_n | ~fabric_release;
-assign released = fabric_release & ~rst_lw;
 
 de25_rst_sync rstlw_sync(.clk(clk_lw), .src(fab_src), .q(rst_lw));
 de25_rst_sync rst50_sync(.clk(clk50), .src(fab_src), .q(rst_50));
@@ -1210,6 +1208,9 @@ always @(posedge clk_lw) begin
 		if(init_cnt == INIT_HOLD) init_done <= 1;
 	end
 end
+// SHELL_STAT.released and the window's mask: a host that waits for it cannot mount into RESET. Not ~reset: the
+// latch below opens on GPO, which the host stores only after this bit.
+assign released = fabric_release & ~rst_lw & init_done;
 
 // The fabric-side memory's status for the shell page (clk_br): SHELL_STAT's two bits and CRAM_STAT.
 wire        cram_clr;
@@ -1639,7 +1640,7 @@ lw_gp #(.CAPS(DE25_CAPS | DE25_CAP_SER)) lw_gp
 	.gp_in_lw(gp_in_lw),
 	.core_magic(core_magic),
 	.ddr_run(ddr_run),
-	.ddr_idle(ddr_idle | ~released),   // while stage 2 is held RUN is 0 and the master in reset: nothing outstanding
+	.ddr_idle(ddr_idle | ~released),   // no host sets RUN before `released` (docs/DE25.md, step 5): nothing outstanding
 	.ddr_stat(ddr_stat),
 	.cram(cram_st),
 	.cram_stat(cram_stat),
