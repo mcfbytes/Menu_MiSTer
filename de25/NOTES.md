@@ -8,7 +8,7 @@ The framework is Template_MiSTer `de25-framework-next` 206dc07, unchanged. The c
 Under `MENU_CORE` the framework drives HDMI from reset, so the 1080p60 defaults show U-Boot's picture before any host
 command; and `ascal` fetches 2 KiB bursts.
 
-## The SDRAM (simulated, not built, not run on a board)
+## The SDRAM (simulated and built, not run on a board)
 
 The SDRAM keeps its contents over a core load, so a core that started after another one found that one's memory. Here
 `de25/rtl/sdram_clear.sv` writes zeros to all of chip 0, 64 MB, once after the PLL locks: 346 ms, its start-up included.
@@ -55,8 +55,8 @@ with this qsf's macros (no error, no implicit net; `ascal`, the PLLs, `cos` and 
 ## Open
 
 - **Framework request:** docs/DE25.md says that the Menu holds `SDRAM_CKE` low; it runs the SDRAM now.
-- **The build with the SDRAM:** if the Fitter stops in `u2b2_re_network_tracer.cpp` (Minimig's tester did), drop the
-  fast output and output-enable registers of `SDRAM_DQ`; the data stays 0 through a row.
+- **The build:** 11,896 ALMs, setup slack 0.230 ns, all 16 `SDRAM_DQ` data and enable registers in the I/O cells. Constant data
+  has no register there, and the Fitter refused the enable without one (Error 24873).
 - **Framework request:** docs/DE25.md quotes this core's `core_mhz` as `100 100`; it is now `100 100@5000ps`.
 - **Board test:** U-Boot's picture, then Main's menu; F1's backgrounds; F9's Linux console and F12 back, with text free
   of torn or shifted lines; a 720p and a 1080p mode; PAL and NTSC menu output; a core load and the way back; CoCo3
