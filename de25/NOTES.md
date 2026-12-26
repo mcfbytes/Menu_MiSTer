@@ -8,7 +8,7 @@ The framework is Template_MiSTer `de25-framework-next` 206dc07, unchanged. The c
 Under `MENU_CORE` the framework drives HDMI from reset, so the 1080p60 defaults show U-Boot's picture before any host
 command; and `ascal` fetches 2 KiB bursts.
 
-## The SDRAM (simulated, not run on a board)
+## The SDRAM (simulated and built, not run on a board)
 
 The SDRAM keeps its contents over a core load, so a core that started after another one found that one's memory. Here
 `de25/rtl/sdram_clear.sv` writes zeros to all 128 MB once after the PLL locks: chip 0 is done after 346 ms, its start-up
@@ -56,7 +56,7 @@ with this qsf's macros (no error, no implicit net; `ascal`, the PLLs, `cos` and 
 
 ## Open
 
-- **The build with chip 0 alone:** 11,896 ALMs, setup slack 0.230 ns, all 16 `SDRAM_DQ` data and enable registers in the I/O cells. Constant data
+- **The build:** 11,896 ALMs, setup slack 0.230 ns, all 16 `SDRAM_DQ` data and enable registers in the I/O cells. Constant data
   has no register there, and the Fitter refused the enable without one (Error 24873).
 - **Framework request:** docs/DE25.md is corrected here for the running SDRAM and `core_mhz`; the framework needs the same.
 - **Board test:** U-Boot's picture, then Main's menu; F1's backgrounds; F9's Linux console and F12 back, with text free
